@@ -1,0 +1,138 @@
+from collections import defaultdict
+import torch
+from torch import Tensor
+from tqdm import tqdm
+import time
+import yaml
+import pathlib
+import os
+from torch.profiler import profiler
+from math import prod, log10
+
+
+def get_coords(shape: tuple[int]) -> Tensor:
+    coords = torch.cartesian_prod(*[torch.arange(s) for s in shape])
+    return coords
+
+def get_dtype(dtype_str: str) -> torch.dtype:
+    if dtype_str == "float32":
+        return torch.float32
+    elif dtype_str == "bfloat16":
+        return torch.bfloat16
+    elif dtype_str == "float16":
+        return torch.float16
+    else:
+        raise ValueError(f"Unsupported dtype: {dtype_str}")
+
+def get_activation(activation_str: str) -> torch.nn.Module:
+    if activation_str == "relu":
+        return torch.nn.ReLU
+    elif activation_str == "silu":
+        return torch.nn.SiLU
+    else:
+        raise ValueError(f"Unsupported activation: {activation_str}")
+
+class NFCompressor:
+    def __init__(self, config: dict, input_shape: tuple[int]):
+        self.config: dict = config
+        self.model: torch.nn.Module = self._get_model(len(input_shape))
+
+    def _get_model(self, dim: int) -> torch.nn.Module:
+        hidden_dim = self.config["model"]["hidden_dim"]
+        n_layers = self.config["model"]["n_layers"]
+        activation = get_activation(self.config["model"]["activation"])
+        layers = []
+        layers.append(torch.nn.Linear(dim, hidden_dim))
+        layers.append(activation())
+        for _ in range(n_layers - 1):
+            layers.append(torch.nn.Linear(hidden_dim, hidden_dim))
+            layers.append(activation())
+        layers.append(torch.nn.Linear(hidden_dim, 1))
+        model = torch.nn.Sequential(*layers)
+        return model
+
+    def _eval(self, X_flat: Tensor, coords: Tensor, batch_size: int) -> dict:
+        self.model.eval()
+        criterion = torch.nn.MSELoss()
+        total_loss = 0.0
+        max_val = 0.0
+        with torch.no_grad():
+            for k in range(0, X_flat.size(0), batch_size):
+                coords_batch = coords[k:k+batch_size]
+                target = X_flat[k:k+batch_size]
+                output = self.model(coords_batch)
+                loss = criterion(output, target)
+                total_loss += loss.item() * coords_batch.size(0)
+                max_val = max(max_val, target.abs().max().item())
+        mse = total_loss / X_flat.size(0)
+        psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
+        return {"mse": mse, "psnr": psnr}
+
+    def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
+        profile = self.config.get("profile", False)
+        dtype = get_dtype(self.config["dtype"])
+        X = X.to(dtype)
+        self.model.to(X)
+        optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
+        X_size = prod(X.shape)
+        n_epochs = self.config["epochs"]
+        batch_size = self.config["batch_size"]
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optim,
+            max_lr=float(self.config["optim"]["lr"]),
+            total_steps=n_epochs * (X_size // batch_size + 1),
+            pct_start=0.1,
+            anneal_strategy='cos',
+            final_div_factor=100
+        )
+        criterion = torch.nn.MSELoss()
+        metrics = defaultdict(list)
+
+        coords = get_coords(X.shape).to(X)
+        X_flat = X.flatten().unsqueeze(-1).to(X)
+        weights = torch.ones(X_size).to(X)
+
+        t0 = time.perf_counter()
+        progress = tqdm(total=n_epochs*(X_size // batch_size + 1), desc="Training", unit="batches")
+        progress.update(0)
+        self.model.train()
+        if profile:
+            prof = profiler.profile(
+            activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.CUDA],
+            schedule=profiler.schedule(wait=1, warmup=1, active=1),
+            on_trace_ready=profiler.tensorboard_trace_handler("./log"),
+            record_shapes=True,
+            with_stack=True,
+            )
+            prof.__enter__()
+
+        for _ in range(n_epochs):
+            for k in range(0, X_size, batch_size):
+                # Since the data is large, we sample with replacement for performance
+                idx = torch.multinomial(weights, X.size(0), replacement=True)
+                coords_batch = coords[idx]
+                target = X_flat[idx]
+                optim.zero_grad()
+                output = self.model(coords_batch)
+                loss = criterion(output, target)
+                loss.backward()
+                optim.step()
+                scheduler.step()
+                if profile:
+                    prof.step()
+                metrics["mse"].append(loss.detach())
+                metrics["time"].append(time.perf_counter() - t0)
+                progress.update()
+
+        progress.close()
+        if profile:
+            prof.__exit__(None, None, None)
+
+        os.makedirs(output_dir, exist_ok=True)
+        torch.save(self.model.state_dict(), output_dir / "model.pt")
+        yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
+
+        eval_metrics = self._eval(X_flat, coords, batch_size)
+        for key, metric in metrics.items():
+            metrics[key] = [m.item() if isinstance(m, torch.Tensor) else m for m in metric]
+        return metrics, eval_metrics

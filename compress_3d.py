@@ -1,0 +1,91 @@
+from collections import defaultdict
+import torch
+from torch import Tensor
+from tqdm import tqdm
+import time
+import yaml
+import matplotlib.pyplot as plt
+import argparse
+import pathlib
+import h5py
+from datetime import datetime
+import os
+import json
+
+from nf import NFCompressor
+from wavelet import WaveletCompressor
+
+
+def get_files(file_config: dict) -> list[pathlib.Path]:
+    dir_path = pathlib.Path(file_config["3d_dir"])
+    files = sorted(dir_path.glob("*.h5"))
+    return files
+
+
+def load_tensor(path: pathlib.Path) -> Tensor:
+    with h5py.File(path, "r") as f:
+        return torch.from_numpy(f["Phi_3D"][:]).to(torch.float32)
+
+
+def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Path):
+    with open(output_dir / "eval_metrics.json", "w") as f:
+        json.dump(eval_metrics, f, indent=4)
+    with open(output_dir / "train_metrics.json", "w") as f:
+        json.dump(train_metrics, f, indent=4)
+
+    if "mse" in train_metrics:
+        plt.figure()
+        plt.plot(train_metrics["time"], train_metrics["mse"])
+        plt.xlabel("Time (s)")
+        plt.ylabel("MSE")
+        plt.title("Training MSE over time")
+        plt.yscale("log")
+        plt.tight_layout()
+        plt.savefig(output_dir / "training_mse.png")
+        plt.close()
+
+
+def main(output: str | None, device: str):
+    config_files = pathlib.Path(__file__).parent / "config_files.yml"
+    config_dir = pathlib.Path(__file__).parent / "configs"
+
+    if output is None:
+        output = pathlib.Path(".") / "outputs" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    else:
+        output = pathlib.Path(output)
+    os.makedirs(output, exist_ok=True)
+    config_files = yaml.safe_load(open(config_files))
+
+    file_list = get_files(config_files)
+
+    X = load_tensor(file_list[0])
+
+    config = yaml.safe_load(open(config_dir / "nf.yml"))
+    compressor_nf = NFCompressor(config, X.shape)
+
+    config = yaml.safe_load(open(config_dir / "wavelet.yml"))
+    compressor_wavelet = WaveletCompressor(config)
+
+    for X_path in file_list[50:]:
+        print(f"Processing file: {X_path.stem}")
+        curr_output = output / X_path.stem
+        os.makedirs(curr_output, exist_ok=True)
+
+        X = load_tensor(X_path).to(device, torch.float32)[:-1,:-1,:]
+
+        # wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
+        # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
+        # print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
+
+        nf_metrics, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
+        save_metrics(nf_metrics, nf_metrics_eval, curr_output / "nf")
+        print(f"NF compression: {nf_metrics_eval['mse']:.6f} MSE, {nf_metrics_eval['psnr']:.2f} PSNR")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Compress a tensor using a neural network.")
+    parser.add_argument("--output", type=str, default=None, help="Path to save the compressed model.")
+    parser.add_argument("--device", type=str, default="cuda", help="Device to use.")
+
+    args = parser.parse_args()
+    main(args.output, args.device)

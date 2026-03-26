@@ -1,0 +1,12 @@
+epochs: 20
+batch_size: 256000
+dtype: float32
+profile: false
+
+optim:
+  lr: 0.001
+
+model:
+  activation: silu
+  hidden_dim: 128
+  n_layers: 6
