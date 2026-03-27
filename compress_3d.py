@@ -1,8 +1,5 @@
-from collections import defaultdict
 import torch
 from torch import Tensor
-from tqdm import tqdm
-import time
 import yaml
 import matplotlib.pyplot as plt
 import argparse
@@ -11,6 +8,7 @@ import h5py
 from datetime import datetime
 import os
 import json
+import numpy as np
 
 from nf import NFCompressor
 from wavelet import WaveletCompressor
@@ -33,12 +31,24 @@ def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Pa
     with open(output_dir / "train_metrics.json", "w") as f:
         json.dump(train_metrics, f, indent=4)
 
-    if "mse" in train_metrics:
+    if "loss" in train_metrics:
         plt.figure()
-        plt.plot(train_metrics["time"], train_metrics["mse"])
+        plt.plot(train_metrics["time"], train_metrics["loss"])
         plt.xlabel("Time (s)")
+        plt.ylabel("Loss")
+        plt.title("Training Loss over time")
+        plt.yscale("log")
+        plt.tight_layout()
+        plt.savefig(output_dir / "training_loss.png")
+        plt.close()
+
+    if isinstance(eval_metrics["mse"], list) and len(eval_metrics["mse"]) > 1:
+        plt.figure()
+        plt.figure()
+        plt.plot(eval_metrics["mse"])
+        plt.xlabel("Epoch")
         plt.ylabel("MSE")
-        plt.title("Training MSE over time")
+        plt.title("Training MSE over epochs")
         plt.yscale("log")
         plt.tight_layout()
         plt.savefig(output_dir / "training_mse.png")
@@ -66,20 +76,20 @@ def main(output: str | None, device: str):
     config = yaml.safe_load(open(config_dir / "wavelet.yml"))
     compressor_wavelet = WaveletCompressor(config)
 
-    for X_path in file_list[50:]:
+    for X_path in file_list:
         print(f"Processing file: {X_path.stem}")
         curr_output = output / X_path.stem
         os.makedirs(curr_output, exist_ok=True)
 
         X = load_tensor(X_path).to(device, torch.float32)[:-1,:-1,:]
 
-        # wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
-        # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
-        # print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
+        wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
+        save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
+        print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
 
         nf_metrics, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
         save_metrics(nf_metrics, nf_metrics_eval, curr_output / "nf")
-        print(f"NF compression: {nf_metrics_eval['mse']:.6f} MSE, {nf_metrics_eval['psnr']:.2f} PSNR")
+        print(f"NF compression: {nf_metrics_eval['mse'][-1]:.6f} MSE, {nf_metrics_eval['psnr'][-1]:.2f} PSNR")
 
 
 if __name__ == "__main__":

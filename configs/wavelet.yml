@@ -1,2 +1,2 @@
 wavelet: db2
-threshold: 0.01
+compression_ratio: 400

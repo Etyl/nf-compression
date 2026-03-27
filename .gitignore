@@ -208,3 +208,6 @@ __marimo__/
 
 log/
 outputs/
+data/
+*.log
+*.out

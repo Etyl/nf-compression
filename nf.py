@@ -8,10 +8,13 @@ import pathlib
 import os
 from torch.profiler import profiler
 from math import prod, log10
+import numpy as np
+
+from layers import LAYERS
 
 
 def get_coords(shape: tuple[int]) -> Tensor:
-    coords = torch.cartesian_prod(*[torch.arange(s) for s in shape])
+    coords = torch.cartesian_prod(*[2 * torch.arange(s) / s - 1 for s in shape])
     return coords
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -24,13 +27,6 @@ def get_dtype(dtype_str: str) -> torch.dtype:
     else:
         raise ValueError(f"Unsupported dtype: {dtype_str}")
 
-def get_activation(activation_str: str) -> torch.nn.Module:
-    if activation_str == "relu":
-        return torch.nn.ReLU
-    elif activation_str == "silu":
-        return torch.nn.SiLU
-    else:
-        raise ValueError(f"Unsupported activation: {activation_str}")
 
 class NFCompressor:
     def __init__(self, config: dict, input_shape: tuple[int]):
@@ -40,13 +36,9 @@ class NFCompressor:
     def _get_model(self, dim: int) -> torch.nn.Module:
         hidden_dim = self.config["model"]["hidden_dim"]
         n_layers = self.config["model"]["n_layers"]
-        activation = get_activation(self.config["model"]["activation"])
-        layers = []
-        layers.append(torch.nn.Linear(dim, hidden_dim))
-        layers.append(activation())
-        for _ in range(n_layers - 1):
-            layers.append(torch.nn.Linear(hidden_dim, hidden_dim))
-            layers.append(activation())
+        layers = [LAYERS[self.config["model"]["activation"]](dim, hidden_dim, is_first=True)]
+        for _ in range(n_layers - 2):
+            layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
         layers.append(torch.nn.Linear(hidden_dim, 1))
         model = torch.nn.Sequential(*layers)
         return model
@@ -77,23 +69,17 @@ class NFCompressor:
         X_size = prod(X.shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
-        scheduler = torch.optim.lr_scheduler.OneCycleLR(
-            optim,
-            max_lr=float(self.config["optim"]["lr"]),
-            total_steps=n_epochs * (X_size // batch_size + 1),
-            pct_start=0.1,
-            anneal_strategy='cos',
-            final_div_factor=100
-        )
-        criterion = torch.nn.MSELoss()
+        total_steps = n_epochs * (X_size // batch_size + 1)
         metrics = defaultdict(list)
+        sampling_strategy = self.config.get("sampling")
 
         coords = get_coords(X.shape).to(X)
         X_flat = X.flatten().unsqueeze(-1).to(X)
-        weights = torch.ones(X_size).to(X)
+        weights = 1000 * torch.ones(X_size).to(X)
 
+        eval_metrics = defaultdict(list)
         t0 = time.perf_counter()
-        progress = tqdm(total=n_epochs*(X_size // batch_size + 1), desc="Training", unit="batches")
+        progress = tqdm(total=total_steps, desc="Training", unit="batches")
         progress.update(0)
         self.model.train()
         if profile:
@@ -109,30 +95,60 @@ class NFCompressor:
         for _ in range(n_epochs):
             for k in range(0, X_size, batch_size):
                 # Since the data is large, we sample with replacement for performance
-                idx = torch.multinomial(weights, X.size(0), replacement=True)
+                idx = torch.multinomial(weights, batch_size, replacement=True)
                 coords_batch = coords[idx]
                 target = X_flat[idx]
                 optim.zero_grad()
                 output = self.model(coords_batch)
-                loss = criterion(output, target)
+
+                dist = (output - target)**2
+
+                ALPHA = 0.7
+                if sampling_strategy == "soft-mining":
+                    with torch.no_grad():
+                        q = (output - target).abs() + 1e-7
+                        q_alpha = torch.pow(q, ALPHA)
+                    dist = dist / q_alpha
+
+                loss = dist.mean()
                 loss.backward()
                 optim.step()
-                scheduler.step()
+
+                if sampling_strategy == "soft-mining":
+                    with torch.no_grad():
+                        weights[idx] = q.squeeze()
+                elif sampling_strategy == "hard-mining":
+                    with torch.no_grad():
+                        q = (output - target).abs() + 1e-7
+                        weights[idx] = q.squeeze()
+
                 if profile:
                     prof.step()
-                metrics["mse"].append(loss.detach())
+                metrics["loss"].append(loss.detach())
                 metrics["time"].append(time.perf_counter() - t0)
                 progress.update()
+
+            if self.config.get("logging", False):
+                eval_metrics_epoch = self._eval(X_flat, coords, batch_size)
+                eval_metrics["mse"].append(eval_metrics_epoch["mse"])
+                eval_metrics["psnr"].append(eval_metrics_epoch["psnr"])
+
 
         progress.close()
         if profile:
             prof.__exit__(None, None, None)
 
         os.makedirs(output_dir, exist_ok=True)
-        torch.save(self.model.state_dict(), output_dir / "model.pt")
+        state_dict = self.model.state_dict()
+        params = [p.detach().cpu().numpy() for p in state_dict.values()]
+        np.savez_compressed(output_dir / "weights.npz", *params)
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
-        eval_metrics = self._eval(X_flat, coords, batch_size)
+        if not self.config.get("logging", False):
+            eval_metrics = self._eval(X_flat, coords, batch_size)
+            for key, metric in eval_metrics.items():
+                eval_metrics[key] = [metric]
+
         for key, metric in metrics.items():
             metrics[key] = [m.item() if isinstance(m, torch.Tensor) else m for m in metric]
         return metrics, eval_metrics

@@ -1,12 +1,19 @@
 epochs: 20
-batch_size: 256000
+batch_size: 128000
 dtype: float32
 profile: false
+logging: true
+
+# Sampling strategy for the training of the model.
+# "uniform", "soft-mining", "hard-mining"
+sampling: soft-mining
 
 optim:
   lr: 0.001
 
 model:
-  activation: silu
+  # The activation function to use in the model.
+  # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
+  activation: gelu
   hidden_dim: 128
   n_layers: 6
