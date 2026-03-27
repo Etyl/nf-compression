@@ -11,6 +11,7 @@ from math import prod, log10
 import numpy as np
 
 from layers import LAYERS
+from pos_encodings import ENCODINGS
 
 
 def get_coords(shape: tuple[int]) -> Tensor:
@@ -36,7 +37,15 @@ class NFCompressor:
     def _get_model(self, dim: int) -> torch.nn.Module:
         hidden_dim = self.config["model"]["hidden_dim"]
         n_layers = self.config["model"]["n_layers"]
-        layers = [LAYERS[self.config["model"]["activation"]](dim, hidden_dim, is_first=True)]
+        layers = []
+
+        encoding = self.config["positional_encoding"]["type"]
+        if encoding in ENCODINGS:
+            encoding_layer = ENCODINGS[encoding](dim, self.config)
+            layers.append(encoding_layer)
+            dim = encoding_layer.get_output_dim()
+
+        layers.append(LAYERS[self.config["model"]["activation"]](dim, hidden_dim, is_first=True))
         for _ in range(n_layers - 2):
             layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
         layers.append(torch.nn.Linear(hidden_dim, 1))
@@ -71,7 +80,8 @@ class NFCompressor:
         batch_size = self.config["batch_size"]
         total_steps = n_epochs * (X_size // batch_size + 1)
         metrics = defaultdict(list)
-        sampling_strategy = self.config.get("sampling")
+        sampling_strategy = self.config["sampling"]["type"]
+        sampling_alpha = self.config["sampling"].get("alpha", 0.7)
 
         coords = get_coords(X.shape).to(X)
         X_flat = X.flatten().unsqueeze(-1).to(X)
@@ -103,11 +113,10 @@ class NFCompressor:
 
                 dist = (output - target)**2
 
-                ALPHA = 0.7
                 if sampling_strategy == "soft-mining":
                     with torch.no_grad():
                         q = (output - target).abs() + 1e-7
-                        q_alpha = torch.pow(q, ALPHA)
+                        q_alpha = torch.pow(q, sampling_alpha)
                     dist = dist / q_alpha
 
                 loss = dist.mean()
@@ -116,10 +125,6 @@ class NFCompressor:
 
                 if sampling_strategy == "soft-mining":
                     with torch.no_grad():
-                        weights[idx] = q.squeeze()
-                elif sampling_strategy == "hard-mining":
-                    with torch.no_grad():
-                        q = (output - target).abs() + 1e-7
                         weights[idx] = q.squeeze()
 
                 if profile:

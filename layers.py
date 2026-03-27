@@ -213,7 +213,7 @@ class GFLayer(nn.Module):
         return wx_b  # is_last==True
 
 
-LAYERS = {
+LAYERS: dict[str, nn.Module] = {
     "relu": ReLULayer,
     "silu": SiLULayer,
     "sine": SineLayer,

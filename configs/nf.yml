@@ -4,9 +4,25 @@ dtype: float32
 profile: false
 logging: true
 
-# Sampling strategy for the training of the model.
-# "uniform", "soft-mining", "hard-mining"
-sampling: soft-mining
+
+sampling:
+  # Sampling strategy for the training of the model.
+  # "uniform", "soft-mining"
+  type: soft-mining
+  # The alpha parameter for the soft-mining sampling strategy
+  # alpha = 0 corresponds to hards mining
+  # alpha = 1 corresponds to importance sampling
+  alpha: 0.7
+
+positional_encoding:
+  # Positional encoding strategy
+  # "none", "fourrier", "fourrier-gauss"
+  type: fourrier-gauss
+  # The number of frequencies to use for the positional encoding
+  size: 128
+  # The standard deviation of the Gaussian used for the fourrier-gauss encoding
+  sigma: 10.0
+
 
 optim:
   lr: 0.001
@@ -16,4 +32,4 @@ model:
   # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
   activation: gelu
   hidden_dim: 128
-  n_layers: 6
+  n_layers: 3

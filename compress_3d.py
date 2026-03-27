@@ -8,7 +8,6 @@ import h5py
 from datetime import datetime
 import os
 import json
-import numpy as np
 
 from nf import NFCompressor
 from wavelet import WaveletCompressor

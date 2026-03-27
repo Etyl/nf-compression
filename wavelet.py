@@ -10,15 +10,16 @@ import yaml
 class WaveletCompressor:
     def __init__(self, config: dict):
         self.config: dict = config
-        self.wavelet = config.get("wavelet", "db1")
-        self.level = config.get("level", None)
 
     def compress(self, X_tensor: torch.Tensor, output_dir: pathlib.Path) -> tuple[dict, dict]:
         # Move to CPU + numpy
         X = X_tensor.detach().cpu().numpy()
 
         # Wavelet decomposition (nD)
-        coeffs = pywt.wavedecn(X, wavelet=self.wavelet, level=self.level, mode="periodization")
+        wavelet = self.config["wavelet"]
+        level = self.config.get("level", None)
+        mode = self.config["mode"]
+        coeffs = pywt.wavedecn(X, wavelet=wavelet, level=level, mode=mode)
 
         # Flatten all coefficients into a single array to compute a global threshold
         all_coeffs = []
@@ -48,7 +49,7 @@ class WaveletCompressor:
             else:
                 coeffs_thresh.append(threshold_array(c))
 
-        X_hat = pywt.waverecn(coeffs_thresh, wavelet=self.wavelet, mode="periodization")
+        X_hat = pywt.waverecn(coeffs_thresh, wavelet=wavelet, mode=mode)
 
 
         # Save compressed coefficients
