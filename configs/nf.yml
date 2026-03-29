@@ -1,9 +1,8 @@
-epochs: 20
+epochs: 300
 batch_size: 128000
 dtype: float32
 profile: false
-logging: true
-
+logging: false
 
 sampling:
   # Sampling strategy for the training of the model.
@@ -14,22 +13,21 @@ sampling:
   # alpha = 1 corresponds to importance sampling
   alpha: 0.7
 
+optim:
+  lr: 0.001
+
 positional_encoding:
   # Positional encoding strategy
   # "none", "fourrier", "fourrier-gauss"
-  type: fourrier-gauss
+  type: "none"
   # The number of frequencies to use for the positional encoding
   size: 128
   # The standard deviation of the Gaussian used for the fourrier-gauss encoding
   sigma: 10.0
 
-
-optim:
-  lr: 0.001
-
 model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
-  activation: gelu
+  activation: finer
   hidden_dim: 128
   n_layers: 3

@@ -15,7 +15,7 @@ from pos_encodings import ENCODINGS
 
 
 def get_coords(shape: tuple[int]) -> Tensor:
-    coords = torch.cartesian_prod(*[2 * torch.arange(s) / s - 1 for s in shape])
+    coords = torch.cartesian_prod(*[2 * torch.arange(s).to(torch.float32) / s - 1 for s in shape])
     return coords
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -129,6 +129,7 @@ class NFCompressor:
 
                 if profile:
                     prof.step()
+
                 metrics["loss"].append(loss.detach())
                 metrics["time"].append(time.perf_counter() - t0)
                 progress.update()
@@ -143,6 +144,7 @@ class NFCompressor:
         if profile:
             prof.__exit__(None, None, None)
 
+        # Save model weights and config
         os.makedirs(output_dir, exist_ok=True)
         state_dict = self.model.state_dict()
         params = [p.detach().cpu().numpy() for p in state_dict.values()]
@@ -156,4 +158,5 @@ class NFCompressor:
 
         for key, metric in metrics.items():
             metrics[key] = [m.item() if isinstance(m, torch.Tensor) else m for m in metric]
+
         return metrics, eval_metrics

@@ -1,0 +1,3 @@
+# add epsilon greedy mixing / add floor
+# benchmark low rank linear layers (constant # params)
+# add noise to sampling

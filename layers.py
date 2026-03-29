@@ -5,9 +5,6 @@ import numpy as np
 import math
 
 
-
-
-
 class ReLULayer(nn.Module):
     def __init__(self, in_features, out_features, bias=True, **kwargs):
         super().__init__()
@@ -25,6 +22,18 @@ class GeLULayer(nn.Module):
 
     def forward(self, input):
         out = torch.nn.functional.gelu(self.linear(input))
+        return out
+
+
+class GeLULayerLR(nn.Module):
+    def __init__(self, in_features, out_features, bias=True, lr_ratio=0.1, **kwargs):
+        super().__init__()
+        lr_dim = max(int(out_features * lr_ratio), 1)
+        self.U = nn.Linear(in_features, lr_dim, bias=False)
+        self.V = nn.Linear(lr_dim, out_features, bias=bias)
+
+    def forward(self, input):
+        out = torch.nn.functional.gelu(self.V(self.U(input)))
         return out
 
 
@@ -135,90 +144,11 @@ class FinerLayer(nn.Module):
         return finer_activation(wx_b, self.omega)
 
 
-class GaussLayer(nn.Module):
-    def __init__(self, in_features, out_features, bias=True, scale=1.0, **kwargs):
-        super().__init__()
-        self.in_features = in_features
-        self.scale = scale
-        self.linear = nn.Linear(in_features, out_features, bias=bias)
-
-    def forward(self, input):
-        return torch.exp(-((self.scale * self.linear(input)) ** 2))
-
-
-def gauss_activation(x, scale):
-    return torch.exp(-((scale * x) ** 2))
-
-
-def gauss_finer_activation(x, scale, omega):
-    return gauss_activation(finer_activation(x, omega), scale)
-
-
-def gauss_finer_activation_norm(x, scale, omega):
-    y = gauss_finer_activation(x, scale, omega)
-    y_min = gauss_activation(torch.tensor(1), scale)
-    y_max = gauss_activation(torch.tensor(0), scale)
-    return (y - y_min) / (y_max - y_min)
-
-
-## GFINER: Gauss-Finer
-class GFLayer(nn.Module):
-    def __init__(
-        self,
-        in_features,
-        out_features,
-        bias=True,
-        scale=1,
-        omega=1,
-        is_first=False,
-        is_last=False,
-        init_method="Pytorch",
-        init_gain=1,
-        fbs=10,
-        hbs=None,
-        norm_activation=False,
-    ):
-        super().__init__()
-        self.scale = scale
-        self.omega = omega
-        self.is_last = is_last
-        self.linear = nn.Linear(in_features, out_features, bias=bias)
-        self.norm_activation = norm_activation
-
-        # init weights
-        init_weights_cond(init_method, self.linear, omega, init_gain, is_first)
-
-        # init bias
-        init_bias_cond(self.linear, fbs, is_first)
-
-    def forward(self, input):
-        wx_b = self.linear(input)
-        if not self.is_last:
-            if self.norm_activation:
-                return gauss_finer_activation_norm(wx_b, self.scale, self.omega)
-            else:
-                return gauss_finer_activation(wx_b, self.scale, self.omega)
-        return wx_b  # is_last==True
-
-    def forward_with_interm(self, input):
-        wx_b = self.linear(input)
-        if not self.is_last:
-            wxb_finer = self.omega * generate_alpha(wx_b) * wx_b
-            sin_acted = torch.sin(wxb_finer)
-            if self.norm_activation:
-                gas_acted = gauss_finer_activation_norm(wx_b, self.scale, self.omega)
-            else:
-                gas_acted = gauss_finer_activation(wx_b, self.scale, self.omega)
-            return self.omega * wx_b, wxb_finer, sin_acted, gas_acted
-        return wx_b  # is_last==True
-
-
 LAYERS: dict[str, nn.Module] = {
     "relu": ReLULayer,
     "silu": SiLULayer,
     "sine": SineLayer,
     "finer": FinerLayer,
-    "gauss": GaussLayer,
-    "fgauss": GFLayer,
     "gelu": GeLULayer,
+    "gelu-lr": GeLULayerLR,
 }
