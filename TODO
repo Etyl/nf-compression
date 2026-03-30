@@ -1,3 +1,4 @@
 # add epsilon greedy mixing / add floor
 # benchmark low rank linear layers (constant # params)
 # add noise to sampling
+# quantisation / check AMP vs forcing dtype

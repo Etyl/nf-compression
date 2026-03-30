@@ -1,13 +1,13 @@
 epochs: 300
 batch_size: 128000
-dtype: float32
+dtype: float16
 profile: false
 logging: false
 
 sampling:
   # Sampling strategy for the training of the model.
   # "uniform", "soft-mining"
-  type: soft-mining
+  type: uniform
   # The alpha parameter for the soft-mining sampling strategy
   # alpha = 0 corresponds to hards mining
   # alpha = 1 corresponds to importance sampling

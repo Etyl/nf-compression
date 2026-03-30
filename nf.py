@@ -57,7 +57,11 @@ class NFCompressor:
         criterion = torch.nn.MSELoss()
         total_loss = 0.0
         max_val = 0.0
-        with torch.no_grad():
+
+        device_type = X_flat.device.type
+        use_amp = device_type in ['cuda', 'xpu']
+
+        with torch.no_grad(), torch.autocast(device_type=device_type, enabled=use_amp):
             for k in range(0, X_flat.size(0), batch_size):
                 coords_batch = coords[k:k+batch_size]
                 target = X_flat[k:k+batch_size]
@@ -65,6 +69,7 @@ class NFCompressor:
                 loss = criterion(output, target)
                 total_loss += loss.item() * coords_batch.size(0)
                 max_val = max(max_val, target.abs().max().item())
+
         mse = total_loss / X_flat.size(0)
         psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
         return {"mse": mse, "psnr": psnr}
@@ -72,8 +77,6 @@ class NFCompressor:
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
         profile = self.config.get("profile", False)
         dtype = get_dtype(self.config["dtype"])
-        X = X.to(dtype)
-        self.model.to(X)
         optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
         X_size = prod(X.shape)
         n_epochs = self.config["epochs"]
@@ -83,6 +86,7 @@ class NFCompressor:
         sampling_strategy = self.config["sampling"]["type"]
         sampling_alpha = self.config["sampling"].get("alpha", 0.7)
 
+        self.model = self.model.to(X.device)
         coords = get_coords(X.shape).to(X)
         X_flat = X.flatten().unsqueeze(-1).to(X)
         weights = 1000 * torch.ones(X_size).to(X)
@@ -92,6 +96,11 @@ class NFCompressor:
         progress = tqdm(total=total_steps, desc="Training", unit="batches")
         progress.update(0)
         self.model.train()
+
+        device_type = X.device.type
+        use_amp = device_type in ['cuda', 'xpu']
+        scaler = torch.amp.GradScaler(device=device_type, enabled=use_amp)
+
         if profile:
             prof = profiler.profile(
             activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.CUDA],
@@ -108,20 +117,26 @@ class NFCompressor:
                 idx = torch.multinomial(weights, batch_size, replacement=True)
                 coords_batch = coords[idx]
                 target = X_flat[idx]
+
                 optim.zero_grad()
-                output = self.model(coords_batch)
 
-                dist = (output - target)**2
+                # --- AMP Autocast Context ---
+                with torch.autocast(device_type=device_type, dtype=dtype, enabled=use_amp):
+                    output = self.model(coords_batch)
+                    dist = (output - target)**2
 
-                if sampling_strategy == "soft-mining":
-                    with torch.no_grad():
-                        q = (output - target).abs() + 1e-7
-                        q_alpha = torch.pow(q, sampling_alpha)
-                    dist = dist / q_alpha
+                    if sampling_strategy == "soft-mining":
+                        with torch.no_grad():
+                            q = (output - target).abs() + 1e-7
+                            q_alpha = torch.pow(q, sampling_alpha)
+                        dist = dist / q_alpha
 
-                loss = dist.mean()
-                loss.backward()
-                optim.step()
+                    loss = dist.mean()
+
+                # --- Scaled Backward Pass and Optimizer Step ---
+                scaler.scale(loss).backward()
+                scaler.step(optim)
+                scaler.update()
 
                 if sampling_strategy == "soft-mining":
                     with torch.no_grad():
@@ -138,7 +153,6 @@ class NFCompressor:
                 eval_metrics_epoch = self._eval(X_flat, coords, batch_size)
                 eval_metrics["mse"].append(eval_metrics_epoch["mse"])
                 eval_metrics["psnr"].append(eval_metrics_epoch["psnr"])
-
 
         progress.close()
         if profile:
