@@ -89,7 +89,12 @@ class NFCompressor:
         self.model = self.model.to(X.device)
         coords = get_coords(X.shape).to(X)
         X_flat = X.flatten().unsqueeze(-1).to(X)
-        weights = 1000 * torch.ones(X_size).to(X)
+
+        # Sampling
+        weights = 10 * torch.ones(X_size).to(X)
+        EPSILON = 0.5
+        sampling_size_uniform = round(batch_size * EPSILON)
+        sampling_size_weighted = batch_size - sampling_size_uniform
 
         eval_metrics = defaultdict(list)
         t0 = time.perf_counter()
@@ -114,13 +119,14 @@ class NFCompressor:
         for _ in range(n_epochs):
             for k in range(0, X_size, batch_size):
                 # Since the data is large, we sample with replacement for performance
-                idx = torch.multinomial(weights, batch_size, replacement=True)
+                idx = torch.randperm(X_size).to(X.device)
+                idx[:sampling_size_weighted] = torch.multinomial(weights, sampling_size_weighted, replacement=True)
+
                 coords_batch = coords[idx]
                 target = X_flat[idx]
 
                 optim.zero_grad()
 
-                # --- AMP Autocast Context ---
                 with torch.autocast(device_type=device_type, dtype=dtype, enabled=use_amp):
                     output = self.model(coords_batch)
                     dist = (output - target)**2
@@ -133,7 +139,7 @@ class NFCompressor:
 
                     loss = dist.mean()
 
-                # --- Scaled Backward Pass and Optimizer Step ---
+                # Scaled Backward Pass and Optimizer Step
                 scaler.scale(loss).backward()
                 scaler.step(optim)
                 scaler.update()

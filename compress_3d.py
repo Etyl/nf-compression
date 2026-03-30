@@ -75,7 +75,7 @@ def main(output: str | None, device: str):
     config = yaml.safe_load(open(config_dir / "wavelet.yml"))
     compressor_wavelet = WaveletCompressor(config)
 
-    for X_path in file_list[400:401]:
+    for X_path in file_list[20:21]:
         print(f"Processing file: {X_path.stem}")
         curr_output = output / X_path.stem
         os.makedirs(curr_output, exist_ok=True)
