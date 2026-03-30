@@ -18,6 +18,9 @@ sampling:
   # The epsilon-greedy exploration parameter for the sampling strategy.
   # With probability eps, a random sample is drawn instead of using the sampling strategy.
   eps: 0.5
+  # The method to use for sampling when using the soft-mining strategy.
+  # Can be "lmc" for the method described in the paper, or "multinomial" for sampling from the distribution defined by the soft-mining weights.
+  method: "multinomial"
 
 preconditioning:
   # Whether to use stochastic preconditioning for the optimization.
