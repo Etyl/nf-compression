@@ -211,3 +211,5 @@ outputs/
 data/
 *.log
 *.out
+
+config_files.yml

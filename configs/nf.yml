@@ -4,17 +4,32 @@ dtype: float16
 profile: false
 logging: false
 
+optim:
+  lr: 0.001
+
 sampling:
   # Sampling strategy for the training of the model.
   # "uniform", "soft-mining"
-  type: uniform
+  type: soft-mining
   # The alpha parameter for the soft-mining sampling strategy
   # alpha = 0 corresponds to hards mining
   # alpha = 1 corresponds to importance sampling
-  alpha: 0.7
+  alpha: 0.5
+  # The epsilon-greedy exploration parameter for the sampling strategy.
+  # With probability eps, a random sample is drawn instead of using the sampling strategy.
+  eps: 0.5
 
-optim:
-  lr: 0.001
+preconditioning:
+  # Whether to use stochastic preconditioning for the optimization.
+  # If true, the coordinates of the input data are randomly perturbed during training.
+  use: false
+  # The starting blur value for the preconditioning.
+  sigma: 0.02
+  # The number of epochs to use for the warmup phase, during which the blur value is kept constant at the starting value.
+  warmup: 10
+  # The decay factor for the blur value during training.
+  # The blur value will be multiplied by gamma every epoch.
+  gamma: 0.97
 
 positional_encoding:
   # Positional encoding strategy

@@ -92,9 +92,15 @@ class NFCompressor:
 
         # Sampling
         weights = 10 * torch.ones(X_size).to(X)
-        EPSILON = 0.5
-        sampling_size_uniform = round(batch_size * EPSILON)
+        sampling_epsilon = self.config["sampling"]["eps"]
+        sampling_size_uniform = round(batch_size * sampling_epsilon)
         sampling_size_weighted = batch_size - sampling_size_uniform
+
+        # Preconditioning
+        use_preconditioning = self.config["preconditioning"]["use"]
+        preconditioning_sigma = self.config["preconditioning"]["sigma"]
+        preconditioning_gamma = self.config["preconditioning"]["gamma"]
+        preconditioning_warmup = self.config["preconditioning"]["warmup"]
 
         eval_metrics = defaultdict(list)
         t0 = time.perf_counter()
@@ -116,14 +122,21 @@ class NFCompressor:
             )
             prof.__enter__()
 
-        for _ in range(n_epochs):
+        for epoch in range(n_epochs):
             for k in range(0, X_size, batch_size):
                 # Since the data is large, we sample with replacement for performance
-                idx = torch.randperm(X_size).to(X.device)
-                idx[:sampling_size_weighted] = torch.multinomial(weights, sampling_size_weighted, replacement=True)
+                idx_uniform = torch.randint(0, X_size, (sampling_size_uniform,), device=X.device)
+                idx_weighted = torch.multinomial(weights, sampling_size_weighted, replacement=True)
+                idx = torch.cat([idx_uniform, idx_weighted])
 
                 coords_batch = coords[idx]
                 target = X_flat[idx]
+
+                if use_preconditioning:
+                    coords_batch = coords_batch + preconditioning_sigma * torch.randn_like(coords_batch)
+
+                    if epoch >= preconditioning_warmup:
+                        preconditioning_sigma *= preconditioning_gamma
 
                 optim.zero_grad()
 
