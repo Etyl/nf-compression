@@ -13,8 +13,7 @@ import numpy as np
 from layers import LAYERS
 from pos_encodings import ENCODINGS
 from sampler import Sampler
-
-
+from scheduler import AdaptiveLRScheduler
 
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -75,18 +74,24 @@ class NFCompressor:
 
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
         profile = self.config.get("profile", False)
+        logging = self.config.get("logging", False)
         dtype = get_dtype(self.config["dtype"])
-        optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
         X_size = prod(X.shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
         total_steps = n_epochs * (X_size // batch_size + 1)
-        metrics = defaultdict(list)
-        sampling_strategy = self.config["sampling"]["type"]
-        sampling_alpha = self.config["sampling"].get("alpha", 0.7)
-        device = X.device
+
 
         self.model = self.model.to(X.device)
+        optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
+
+        scheduler_type = self.config["scheduler"]["type"]
+        if scheduler_type == "none":
+            lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optim, lambda epoch: 1.0)
+        elif scheduler_type == "cosine-similarity":
+            lr_scheduler = AdaptiveLRScheduler(optim)
+        else:
+            raise ValueError(f"Unsupported scheduler type: {scheduler_type}")
 
         # Sampling
         sampler = Sampler(X, self.config)
@@ -97,6 +102,7 @@ class NFCompressor:
         preconditioning_gamma = self.config["preconditioning"]["gamma"]
         preconditioning_warmup = self.config["preconditioning"]["warmup"]
 
+        metrics = defaultdict(list)
         eval_metrics = defaultdict(list)
         t0 = time.perf_counter()
         progress = tqdm(total=total_steps, desc="Training", unit="batches")
@@ -104,8 +110,10 @@ class NFCompressor:
         self.model.train()
 
         device_type = X.device.type
-        use_amp = device_type in ['cuda', 'xpu']
-        scaler = torch.amp.GradScaler(device=device_type, enabled=use_amp and self.config["gradient_scaling"])
+        use_amp = device_type in ['cuda', 'xpu'] and dtype in [torch.float16, torch.bfloat16]
+        use_grad_scaler = use_amp and dtype == torch.float16 and self.config["gradient_scaling"]
+        scaler = torch.amp.GradScaler(device=device_type, enabled=use_grad_scaler)
+        max_grad_norm = float(self.config.get("max_grad_norm", 0.0))
 
         if profile:
             prof = profiler.profile(
@@ -127,25 +135,41 @@ class NFCompressor:
                     if epoch >= preconditioning_warmup:
                         preconditioning_sigma *= preconditioning_gamma
 
-                optim.zero_grad()
+                optim.zero_grad(set_to_none=True)
 
                 with torch.autocast(device_type=device_type, dtype=dtype, enabled=use_amp):
                     output = self.model(coords_batch)
                     loss = sampler.compute_loss(output)
 
-                # Scaled Backward Pass and Optimizer Step
+                # Scaled backward pass. Unscale before any gradient-dependent logic.
+                scale_before = scaler.get_scale() if scaler.is_enabled() else None
                 scaler.scale(loss).backward()
+                scaler.unscale_(optim)
+
+                if max_grad_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_grad_norm)
+
+                # Step optimizer via scaler.
                 scaler.step(optim)
                 scaler.update()
+
+                # Only advance the adaptive scheduler when optimizer step was not skipped.
+                if scaler.is_enabled():
+                    scale_after = scaler.get_scale()
+                    if scale_after >= scale_before:
+                        lr_scheduler.step()
+                else:
+                    lr_scheduler.step()
 
                 if profile:
                     prof.step()
 
                 metrics["loss"].append(loss.detach())
                 metrics["time"].append(time.perf_counter() - t0)
+                metrics["lr"].append(lr_scheduler.get_last_lr()[0])
                 progress.update()
 
-            if self.config.get("logging", False):
+            if logging:
                 # TODO refactor this
                 eval_metrics_epoch = self._eval(sampler.X_flat, sampler.coords, batch_size)
                 eval_metrics["mse"].append(eval_metrics_epoch["mse"])

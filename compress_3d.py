@@ -38,7 +38,17 @@ def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Pa
         plt.title("Training Loss over time")
         plt.yscale("log")
         plt.tight_layout()
-        plt.savefig(output_dir / "training_loss.png")
+        plt.savefig(output_dir / "training_loss.svg")
+        plt.close()
+
+    if "lr" in train_metrics:
+        plt.figure()
+        plt.plot(train_metrics["lr"])
+        plt.xlabel("Step")
+        plt.ylabel("Learning Rate")
+        plt.yscale("log")
+        plt.tight_layout()
+        plt.savefig(output_dir / "training_lr.svg")
         plt.close()
 
     if isinstance(eval_metrics["mse"], list) and len(eval_metrics["mse"]) > 1:
@@ -83,9 +93,9 @@ def main(output: str | None, device: str):
 
         X = load_tensor(X_path).to(device, torch.float32)[:-1,:-1,:]
 
-        wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
-        save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
-        print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
+        # wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
+        # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
+        # print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
 
         nf_metrics, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
         save_metrics(nf_metrics, nf_metrics_eval, curr_output / "nf")

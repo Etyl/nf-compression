@@ -213,3 +213,6 @@ data/
 *.out
 
 config_files.yml
+.codex
+*.svg
+*.png

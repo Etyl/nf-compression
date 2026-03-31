@@ -37,13 +37,15 @@ class Sampler:
 
     def compute_loss(self, X_pred: Tensor) -> Tensor:
         target = self.X_flat[self.idx]
-        dist = (X_pred - target)**2
+        # Keep loss math in fp32 to avoid fp16 overflow/underflow in mining weights.
+        diff = (X_pred.float() - target.float())
+        dist = diff**2
 
         if self.sampling_type == "soft-mining":
             with torch.no_grad():
-                q = (X_pred - target).abs() + 1e-7
-                q_alpha = torch.pow(q, self.sampling_alpha)
-                self.weights[self.idx] = q.squeeze()
+                q = diff.abs() + 1e-7
+                q_alpha = torch.pow(q, self.sampling_alpha).clamp_min(1e-6)
+                self.weights[self.idx] = q.squeeze().to(self.weights.dtype)
             dist = dist / q_alpha
 
         loss = dist.mean()
