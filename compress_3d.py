@@ -66,6 +66,7 @@ def main(output: str | None, device: str):
     config_files = yaml.safe_load(open(config_files))
 
     file_list = get_files(config_files)
+    file_list = list(filter(lambda x: x.stem == "Phi_3D_d00400", file_list))
 
     X = load_tensor(file_list[0])
 

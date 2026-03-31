@@ -12,11 +12,10 @@ import numpy as np
 
 from layers import LAYERS
 from pos_encodings import ENCODINGS
+from sampler import Sampler
 
 
-def get_coords(shape: tuple[int]) -> Tensor:
-    coords = torch.cartesian_prod(*[2 * torch.arange(s).to(torch.float32) / s - 1 for s in shape])
-    return coords
+
 
 def get_dtype(dtype_str: str) -> torch.dtype:
     if dtype_str == "float32":
@@ -85,16 +84,12 @@ class NFCompressor:
         metrics = defaultdict(list)
         sampling_strategy = self.config["sampling"]["type"]
         sampling_alpha = self.config["sampling"].get("alpha", 0.7)
+        device = X.device
 
         self.model = self.model.to(X.device)
-        coords = get_coords(X.shape).to(X)
-        X_flat = X.flatten().unsqueeze(-1).to(X)
 
         # Sampling
-        weights = 10 * torch.ones(X_size).to(X)
-        sampling_epsilon = self.config["sampling"]["eps"]
-        sampling_size_uniform = round(batch_size * sampling_epsilon)
-        sampling_size_weighted = batch_size - sampling_size_uniform
+        sampler = Sampler(X, self.config)
 
         # Preconditioning
         use_preconditioning = self.config["preconditioning"]["use"]
@@ -110,7 +105,7 @@ class NFCompressor:
 
         device_type = X.device.type
         use_amp = device_type in ['cuda', 'xpu']
-        scaler = torch.amp.GradScaler(device=device_type, enabled=use_amp)
+        scaler = torch.amp.GradScaler(device=device_type, enabled=use_amp and self.config["gradient_scaling"])
 
         if profile:
             prof = profiler.profile(
@@ -124,13 +119,7 @@ class NFCompressor:
 
         for epoch in range(n_epochs):
             for k in range(0, X_size, batch_size):
-                # Since the data is large, we sample with replacement for performance
-                idx_uniform = torch.randint(0, X_size, (sampling_size_uniform,), device=X.device)
-                idx_weighted = torch.multinomial(weights, sampling_size_weighted, replacement=True)
-                idx = torch.cat([idx_uniform, idx_weighted])
-
-                coords_batch = coords[idx]
-                target = X_flat[idx]
+                coords_batch = sampler.sample()
 
                 if use_preconditioning:
                     coords_batch = coords_batch + preconditioning_sigma * torch.randn_like(coords_batch)
@@ -142,24 +131,12 @@ class NFCompressor:
 
                 with torch.autocast(device_type=device_type, dtype=dtype, enabled=use_amp):
                     output = self.model(coords_batch)
-                    dist = (output - target)**2
-
-                    if sampling_strategy == "soft-mining":
-                        with torch.no_grad():
-                            q = (output - target).abs() + 1e-7
-                            q_alpha = torch.pow(q, sampling_alpha)
-                        dist = dist / q_alpha
-
-                    loss = dist.mean()
+                    loss = sampler.compute_loss(output)
 
                 # Scaled Backward Pass and Optimizer Step
                 scaler.scale(loss).backward()
                 scaler.step(optim)
                 scaler.update()
-
-                if sampling_strategy == "soft-mining":
-                    with torch.no_grad():
-                        weights[idx] = q.squeeze()
 
                 if profile:
                     prof.step()
@@ -169,7 +146,8 @@ class NFCompressor:
                 progress.update()
 
             if self.config.get("logging", False):
-                eval_metrics_epoch = self._eval(X_flat, coords, batch_size)
+                # TODO refactor this
+                eval_metrics_epoch = self._eval(sampler.X_flat, sampler.coords, batch_size)
                 eval_metrics["mse"].append(eval_metrics_epoch["mse"])
                 eval_metrics["psnr"].append(eval_metrics_epoch["psnr"])
 
@@ -185,7 +163,8 @@ class NFCompressor:
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
         if not self.config.get("logging", False):
-            eval_metrics = self._eval(X_flat, coords, batch_size)
+            # TODO refactor this
+            eval_metrics = self._eval(sampler.X_flat, sampler.coords, batch_size)
             for key, metric in eval_metrics.items():
                 eval_metrics[key] = [metric]
 

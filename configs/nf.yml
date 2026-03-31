@@ -1,6 +1,7 @@
 epochs: 300
 batch_size: 128000
 dtype: float16
+gradient_scaling: true
 profile: false
 logging: false
 
