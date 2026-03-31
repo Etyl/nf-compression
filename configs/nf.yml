@@ -1,17 +1,13 @@
-epochs: 300
+epochs: 2
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
-profile: false
-logging: true
+max_grad_norm: 10.0
+profile: true
+logging: false
 
 optim:
   lr: 0.005
-
-scheduler:
-  # Learning rate scheduler type.
-  # "none", "cosine-similarity"
-  type: cosine-similarity
 
 sampling:
   # Sampling strategy for the training of the model.

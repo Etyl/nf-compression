@@ -13,7 +13,6 @@ import numpy as np
 from layers import LAYERS
 from pos_encodings import ENCODINGS
 from sampler import Sampler
-from scheduler import AdaptiveLRScheduler
 
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -85,14 +84,6 @@ class NFCompressor:
         self.model = self.model.to(X.device)
         optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
 
-        scheduler_type = self.config["scheduler"]["type"]
-        if scheduler_type == "none":
-            lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optim, lambda epoch: 1.0)
-        elif scheduler_type == "cosine-similarity":
-            lr_scheduler = AdaptiveLRScheduler(optim)
-        else:
-            raise ValueError(f"Unsupported scheduler type: {scheduler_type}")
-
         # Sampling
         sampler = Sampler(X, self.config)
 
@@ -105,7 +96,7 @@ class NFCompressor:
         metrics = defaultdict(list)
         eval_metrics = defaultdict(list)
         t0 = time.perf_counter()
-        progress = tqdm(total=total_steps, desc="Training", unit="batches")
+        progress = tqdm(total=total_steps, desc="Training", unit="batches", mininterval=0.5)
         progress.update(0)
         self.model.train()
 
@@ -113,15 +104,16 @@ class NFCompressor:
         use_amp = device_type in ['cuda', 'xpu'] and dtype in [torch.float16, torch.bfloat16]
         use_grad_scaler = use_amp and dtype == torch.float16 and self.config["gradient_scaling"]
         scaler = torch.amp.GradScaler(device=device_type, enabled=use_grad_scaler)
-        max_grad_norm = float(self.config.get("max_grad_norm", 0.0))
+        max_grad_norm = float(self.config["max_grad_norm"])
 
         if profile:
             prof = profiler.profile(
-            activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.CUDA],
-            schedule=profiler.schedule(wait=1, warmup=1, active=1),
-            on_trace_ready=profiler.tensorboard_trace_handler("./log"),
-            record_shapes=True,
-            with_stack=True,
+                activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.CUDA],
+                schedule=profiler.schedule(wait=1, warmup=1, active=1),
+                on_trace_ready=profiler.tensorboard_trace_handler("./log"),
+                record_shapes=False,
+                with_stack=False,
+                profile_memory=True
             )
             prof.__enter__()
 
@@ -141,32 +133,18 @@ class NFCompressor:
                     output = self.model(coords_batch)
                     loss = sampler.compute_loss(output)
 
-                # Scaled backward pass. Unscale before any gradient-dependent logic.
-                scale_before = scaler.get_scale() if scaler.is_enabled() else None
+
                 scaler.scale(loss).backward()
                 scaler.unscale_(optim)
-
-                if max_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_grad_norm)
-
-                # Step optimizer via scaler.
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_grad_norm)
                 scaler.step(optim)
                 scaler.update()
-
-                # Only advance the adaptive scheduler when optimizer step was not skipped.
-                if scaler.is_enabled():
-                    scale_after = scaler.get_scale()
-                    if scale_after >= scale_before:
-                        lr_scheduler.step()
-                else:
-                    lr_scheduler.step()
 
                 if profile:
                     prof.step()
 
                 metrics["loss"].append(loss.detach())
                 metrics["time"].append(time.perf_counter() - t0)
-                metrics["lr"].append(lr_scheduler.get_last_lr()[0])
                 progress.update()
 
             if logging:
