@@ -1,30 +1,31 @@
 import torch
 from torch import Tensor
-import torch.nn as nn
-from math import prod
+from math import prod, sqrt
 
-def get_coords(shape: tuple[int]) -> Tensor:
-    coords = torch.cartesian_prod(*[2 * torch.arange(s).to(torch.float32) / s - 1 for s in shape])
-    return coords
+from utils import get_coords
 
-class Sampler:
+
+class MultinomialSampler:
     def __init__(self, X: Tensor, config: dict):
         self.X = X
         self.config = config
         self.X_size = prod(X.shape)
-        batch_size = self.config["batch_size"]
+        self.batch_size = self.config["batch_size"]
 
         self.sampling_type = self.config["sampling"]["type"]
         self.sampling_alpha = self.config["sampling"]["alpha"]
+        self.sampling_method = self.config["sampling"]["method"]
 
         self.coords = get_coords(X.shape).to(X)
         self.X_flat = X.flatten().unsqueeze(-1).to(X)
 
         self.weights = 10 * torch.ones(self.X_size).to(X)
         sampling_epsilon = self.config["sampling"]["eps"]
-        self.sampling_size_uniform = round(batch_size * sampling_epsilon)
-        self.sampling_size_weighted = batch_size - self.sampling_size_uniform
+        self.sampling_size_uniform = round(self.batch_size * sampling_epsilon)
+        self.sampling_size_weighted = self.batch_size - self.sampling_size_uniform
 
+
+    @torch.no_grad()
     def sample(self) -> Tensor:
         # Since the data is large, we sample with replacement for performance
         idx_uniform = torch.randint(0, self.X_size, (self.sampling_size_uniform,), device=self.X_flat.device)
@@ -50,3 +51,92 @@ class Sampler:
 
         loss = dist.mean()
         return loss
+
+
+class LMCSampler:
+    def __init__(self, X: Tensor, config: dict):
+        self.X = X
+        self.config = config
+        self.X_size = prod(X.shape)
+        self.shape = X.shape
+        self.batch_size = self.config["batch_size"]
+
+        self.sampling_type = self.config["sampling"]["type"]
+        self.sampling_alpha = self.config["sampling"]["alpha"]
+        self.a = 0.01
+        self.b = 0.01
+
+        self.grad_q = None
+        self.coords = torch.rand((self.batch_size, len(self.shape)), device=self.device) * 2 - 1
+
+    def sample(self) -> Tensor:
+        if self.grad_q is None:
+            self.coords = self.coords.detach().requires_grad_(True)
+            return self.coords
+
+        with torch.no_grad():
+            noise = torch.randn_like(self.coords) * sqrt(self.b)
+            self.coords = self.coords + self.a * self.grad_q + noise
+
+            # take modulo to stay in the valid range
+            for i in range(len(self.shape)):
+                self.coords[:, i] = (self.coords[:, i] + 1) % 2 - 1
+
+        self.coords = self.coords.detach().requires_grad_(True)
+        return self.coords
+
+
+    def compute_loss(self, X_pred: Tensor) -> Tensor:
+        coords_int = ((self.coords + 1) * torch.tensor(self.shape, device=X_pred.device) / 2).floor().long()
+        for i in range(len(self.shape)):
+            assert (coords_int[:, i] >= 0).all() and (coords_int[:, i] < self.shape[i]).all(), f"Coords out of bounds: {coords_int[:, i].min()} to {coords_int[:, i].max()} with shape {self.shape[i]}"
+        target = self.X[tuple(coords_int.t())]
+        target = target.unsqueeze(-1)
+        diff = (X_pred.float() - target.float())
+
+        log_q = torch.log(diff.abs().clamp_min(1e-4))
+        self.grad_q = torch.autograd.grad(log_q.sum(), self.coords, retain_graph=True)[0]
+
+        dist = diff**2
+
+        if self.sampling_type == "soft-mining":
+            with torch.no_grad():
+                q = diff.abs() + 1e-7
+                q_alpha = torch.pow(q, self.sampling_alpha).clamp_min(1e-6)
+            dist = dist / q_alpha
+
+        loss = dist.mean()
+        return loss
+
+
+class UniformSampler:
+    def __init__(self, X: Tensor, config: dict):
+        self.X = X
+        self.config = config
+        self.X_size = prod(X.shape)
+        self.shape = X.shape
+        self.batch_size = self.config["batch_size"]
+        self.device = X.device
+
+    @torch.no_grad()
+    def sample(self) -> Tensor:
+        self.coords = torch.rand((self.batch_size, len(self.shape)), device=self.device) * 2 - 1
+        return self.coords
+
+    def compute_loss(self, X_pred: Tensor) -> Tensor:
+        coords_int = ((self.coords + 1) * torch.tensor(self.shape, device=X_pred.device) / 2).floor().long()
+        for i in range(len(self.shape)):
+            assert (coords_int[:, i] >= 0).all() and (coords_int[:, i] < self.shape[i]).all(), f"Coords out of bounds: {coords_int[:, i].min()} to {coords_int[:, i].max()} with shape {self.shape[i]}"
+
+        target = self.X[tuple(coords_int.t())]
+        target = target.unsqueeze(-1)
+        dist = (X_pred.float() - target.float())**2
+        loss = dist.mean()
+        return loss
+
+
+SAMPLERS = {
+    "multinomial": MultinomialSampler,
+    "lmc": LMCSampler,
+    "uniform": UniformSampler
+}

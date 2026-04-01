@@ -1,16 +1,19 @@
-epochs: 2
+epochs: 100
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
-max_grad_norm: 10.0
-profile: true
+max_grad_norm: 1.0
+profile: false
 logging: false
 
 optim:
   lr: 0.005
 
 sampling:
-  # Sampling strategy for the training of the model.
+  # The method to use for sampling when using the soft-mining strategy.
+  # "uniform", "lmc", "multinomial"
+  method: uniform
+  # Sampling loss for the training of the model.
   # "uniform", "soft-mining"
   type: soft-mining
   # The alpha parameter for the soft-mining sampling strategy
@@ -20,9 +23,8 @@ sampling:
   # The epsilon-greedy exploration parameter for the sampling strategy.
   # With probability eps, a random sample is drawn instead of using the sampling strategy.
   eps: 0.5
-  # The method to use for sampling when using the soft-mining strategy.
-  # Can be "lmc" for the method described in the paper, or "multinomial" for sampling from the distribution defined by the soft-mining weights.
-  method: "multinomial"
+
+
 
 preconditioning:
   # Whether to use stochastic preconditioning for the optimization.

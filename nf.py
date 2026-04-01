@@ -12,7 +12,8 @@ import numpy as np
 
 from layers import LAYERS
 from pos_encodings import ENCODINGS
-from sampler import Sampler
+from sampler import SAMPLERS
+from utils import get_coords
 
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -49,7 +50,11 @@ class NFCompressor:
         model = torch.nn.Sequential(*layers)
         return model
 
-    def _eval(self, X_flat: Tensor, coords: Tensor, batch_size: int) -> dict:
+    def _eval(self, X: Tensor, batch_size: int) -> dict:
+        if not hasattr(self, "coords"):
+            self.coords = get_coords(X.shape)
+
+        X_flat = X.flatten().unsqueeze(-1)
         self.model.eval()
         criterion = torch.nn.MSELoss()
         total_loss = 0.0
@@ -60,7 +65,7 @@ class NFCompressor:
 
         with torch.no_grad(), torch.autocast(device_type=device_type, enabled=use_amp):
             for k in range(0, X_flat.size(0), batch_size):
-                coords_batch = coords[k:k+batch_size]
+                coords_batch = self.coords[k:k+batch_size].to(X.device)
                 target = X_flat[k:k+batch_size]
                 output = self.model(coords_batch)
                 loss = criterion(output, target)
@@ -85,7 +90,10 @@ class NFCompressor:
         optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
 
         # Sampling
-        sampler = Sampler(X, self.config)
+        sampling_method = self.config["sampling"]["method"]
+        if sampling_method not in SAMPLERS:
+            raise ValueError(f"Unsupported sampling method: {sampling_method}")
+        sampler = SAMPLERS[self.config["sampling"]["method"]](X, self.config)
 
         # Preconditioning
         use_preconditioning = self.config["preconditioning"]["use"]
@@ -149,7 +157,7 @@ class NFCompressor:
 
             if logging:
                 # TODO refactor this
-                eval_metrics_epoch = self._eval(sampler.X_flat, sampler.coords, batch_size)
+                eval_metrics_epoch = self._eval(X, batch_size)
                 eval_metrics["mse"].append(eval_metrics_epoch["mse"])
                 eval_metrics["psnr"].append(eval_metrics_epoch["psnr"])
 
@@ -166,7 +174,7 @@ class NFCompressor:
 
         if not self.config.get("logging", False):
             # TODO refactor this
-            eval_metrics = self._eval(sampler.X_flat, sampler.coords, batch_size)
+            eval_metrics = self._eval(X, batch_size)
             for key, metric in eval_metrics.items():
                 eval_metrics[key] = [metric]
 
