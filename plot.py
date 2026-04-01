@@ -3,10 +3,10 @@ import json
 
 
 dirs = [
-    "/home/mind/hvernina/nf-compression/outputs/2026-03-31_14-57-07/Phi_3D_d00400",
-    "/home/mind/hvernina/nf-compression/outputs/2026-03-31_15-21-59/Phi_3D_d00400"
+    "C:/Users/Hippolyte/Documents/INRIA/nf-compression/outputs/2026-04-01_17-34-43/Phi_3D_d00402",
+    "C:/Users/Hippolyte/Documents/INRIA/nf-compression/outputs/2026-04-01_17-37-48/Phi_3D_d00402"
 ]
-labels = ["none", "cossim"]
+labels = ["none", "clipping"]
 
 plt.figure()
 for k in range(len(dirs)):

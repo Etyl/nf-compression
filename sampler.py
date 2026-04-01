@@ -60,6 +60,7 @@ class LMCSampler:
         self.X_size = prod(X.shape)
         self.shape = X.shape
         self.batch_size = self.config["batch_size"]
+        self.device = X.device
 
         self.sampling_type = self.config["sampling"]["type"]
         self.sampling_alpha = self.config["sampling"]["alpha"]
@@ -117,6 +118,13 @@ class UniformSampler:
         self.shape = X.shape
         self.batch_size = self.config["batch_size"]
         self.device = X.device
+        self.X_flat = X.flatten().unsqueeze(-1).to(X)
+        self.shape_tensor = torch.tensor(self.shape, device=self.device, dtype=self.X.dtype)
+        self.multipliers = torch.tensor(
+            [int(torch.prod(torch.tensor(self.shape[i+1:], dtype=torch.long))) for i in range(len(self.shape))],
+            device=self.device,
+            dtype=torch.long
+        )
 
     @torch.no_grad()
     def sample(self) -> Tensor:
@@ -124,12 +132,11 @@ class UniformSampler:
         return self.coords
 
     def compute_loss(self, X_pred: Tensor) -> Tensor:
-        coords_int = ((self.coords + 1) * torch.tensor(self.shape, device=X_pred.device) / 2).floor().long()
-        for i in range(len(self.shape)):
-            assert (coords_int[:, i] >= 0).all() and (coords_int[:, i] < self.shape[i]).all(), f"Coords out of bounds: {coords_int[:, i].min()} to {coords_int[:, i].max()} with shape {self.shape[i]}"
+        # Map coords [-1, 1] -> [0, shape-1] integer indices
+        coords_int = ((self.coords + 1) * self.shape_tensor / 2).floor().long()
+        linear_idx = (coords_int * self.multipliers).sum(dim=1)
+        target = self.X_flat[linear_idx]
 
-        target = self.X[tuple(coords_int.t())]
-        target = target.unsqueeze(-1)
         dist = (X_pred.float() - target.float())**2
         loss = dist.mean()
         return loss

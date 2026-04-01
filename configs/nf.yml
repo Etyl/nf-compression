@@ -1,13 +1,23 @@
-epochs: 100
+epochs: 300
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
-max_grad_norm: 1.0
 profile: false
 logging: false
 
 optim:
-  lr: 0.005
+  lr: 0.01
+
+clipping:
+  # The method to use for gradient clipping.
+  # "none", "value", "quantile"
+  method: quantile
+  # The maximum norm to use for gradient clipping when using the "value" method.
+  value: 1.0
+  # The quantile to use for gradient clipping when using the "quantile" method.
+  quantile: 0.98
+  # The number of past gradient norms to keep in the history for the "quantile" clipping method.
+  history_length: 200
 
 sampling:
   # The method to use for sampling when using the soft-mining strategy.
@@ -23,7 +33,6 @@ sampling:
   # The epsilon-greedy exploration parameter for the sampling strategy.
   # With probability eps, a random sample is drawn instead of using the sampling strategy.
   eps: 0.5
-
 
 
 preconditioning:

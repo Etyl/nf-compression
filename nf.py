@@ -14,6 +14,7 @@ from layers import LAYERS
 from pos_encodings import ENCODINGS
 from sampler import SAMPLERS
 from utils import get_coords
+from clipper import QuantileClipper
 
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -89,6 +90,21 @@ class NFCompressor:
         self.model = self.model.to(X.device)
         optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
 
+        clipping_method = self.config["clipping"]["method"]
+        if clipping_method == "none":
+            clipper = None
+        elif clipping_method == "value":
+            clipper = None
+            clipping_value = self.config["clipping"]["value"]
+        elif clipping_method == "quantile":
+            clipper = QuantileClipper(
+                self.model.parameters(),
+                quantile=self.config["clipping"]["quantile"],
+                history_length=self.config["clipping"]["history_length"]
+            )
+        else:
+            raise ValueError(f"Unsupported clipping method: {clipping_method}")
+
         # Sampling
         sampling_method = self.config["sampling"]["method"]
         if sampling_method not in SAMPLERS:
@@ -112,7 +128,6 @@ class NFCompressor:
         use_amp = device_type in ['cuda', 'xpu'] and dtype in [torch.float16, torch.bfloat16]
         use_grad_scaler = use_amp and dtype == torch.float16 and self.config["gradient_scaling"]
         scaler = torch.amp.GradScaler(device=device_type, enabled=use_grad_scaler)
-        max_grad_norm = float(self.config["max_grad_norm"])
 
         if profile:
             prof = profiler.profile(
@@ -120,8 +135,7 @@ class NFCompressor:
                 schedule=profiler.schedule(wait=1, warmup=1, active=1),
                 on_trace_ready=profiler.tensorboard_trace_handler("./log"),
                 record_shapes=False,
-                with_stack=False,
-                profile_memory=True
+                with_stack=True,
             )
             prof.__enter__()
 
@@ -141,15 +155,23 @@ class NFCompressor:
                     output = self.model(coords_batch)
                     loss = sampler.compute_loss(output)
 
-
                 scaler.scale(loss).backward()
                 scaler.unscale_(optim)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_grad_norm)
+
+                if clipper is not None:
+                    clipper.step()
+                elif clipping_method == "value":
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=clipping_value)
+
                 scaler.step(optim)
                 scaler.update()
 
                 if profile:
                     prof.step()
+
+                if logging or True:
+                    grad_norm = torch.sqrt(sum(p.grad.detach().float().norm()**2 for p in self.model.parameters() if p.grad is not None))
+                    metrics["grad_norm"].append(grad_norm)
 
                 metrics["loss"].append(loss.detach())
                 metrics["time"].append(time.perf_counter() - t0)

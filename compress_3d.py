@@ -41,14 +41,14 @@ def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Pa
         plt.savefig(output_dir / "training_loss.svg")
         plt.close()
 
-    if "lr" in train_metrics:
+    if "grad_norm" in train_metrics:
         plt.figure()
-        plt.plot(train_metrics["lr"])
+        plt.plot(train_metrics["grad_norm"])
         plt.xlabel("Step")
-        plt.ylabel("Learning Rate")
+        plt.ylabel("Gradient Norm")
         plt.yscale("log")
         plt.tight_layout()
-        plt.savefig(output_dir / "training_lr.svg")
+        plt.savefig(output_dir / "training_grad_norm.svg")
         plt.close()
 
     if isinstance(eval_metrics["mse"], list) and len(eval_metrics["mse"]) > 1:
