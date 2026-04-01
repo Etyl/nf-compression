@@ -169,7 +169,7 @@ class NFCompressor:
                 if profile:
                     prof.step()
 
-                if logging or True:
+                if logging:
                     grad_norm = torch.sqrt(sum(p.grad.detach().float().norm()**2 for p in self.model.parameters() if p.grad is not None))
                     metrics["grad_norm"].append(grad_norm)
 
