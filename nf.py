@@ -169,7 +169,7 @@ class NFCompressor:
                 if profile:
                     prof.step()
 
-                if logging or True:
+                if logging:
                     grad_norm = torch.sqrt(sum(p.grad.detach().float().norm()**2 for p in self.model.parameters() if p.grad is not None))
                     metrics["grad_norm"].append(grad_norm)
 
@@ -191,6 +191,7 @@ class NFCompressor:
         os.makedirs(output_dir, exist_ok=True)
         state_dict = self.model.state_dict()
         params = [p.detach().cpu().numpy() for p in state_dict.values()]
+        torch.save(state_dict, output_dir / "model.pt")
         np.savez_compressed(output_dir / "weights.npz", *params)
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
