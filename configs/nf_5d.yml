@@ -7,7 +7,7 @@ logging: false
 predict_dims: [0]
 
 optim:
-  lr: 0.01
+  lr: 0.003
 
 clipping:
   # The method to use for gradient clipping.
@@ -16,7 +16,7 @@ clipping:
   # The maximum norm to use for gradient clipping when using the "value" method.
   value: 1.0
   # The quantile to use for gradient clipping when using the "quantile" method.
-  quantile: 0.98
+  quantile: 0.95
   # The number of past gradient norms to keep in the history for the "quantile" clipping method.
   history_length: 200
 

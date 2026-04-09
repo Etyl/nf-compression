@@ -2,7 +2,7 @@ import torch
 from torch import Tensor
 from math import prod, sqrt
 
-from utils import get_coords
+from utils import get_coords, get_input_shape, get_target
 
 
 class MultinomialSampler:
@@ -118,14 +118,15 @@ class UniformSampler:
         self.X_size = prod(X.shape)
         self.shape = X.shape
         self.predict_dims = config["predict_dims"]
-        self.input_shape = [self.shape[k] for k in range(len(self.shape)) if k not in self.predict_dims]
+        self.input_shape = get_input_shape(self.shape, self.predict_dims)
         self.output_shape = [self.shape[k] for k in range(len(self.shape)) if k in self.predict_dims]
         self.batch_size = self.config["batch_size"]
-        input_dims = [k for k in range(len(self.shape)) if k not in self.predict_dims]
+        print("Predict dims:", self.predict_dims)
+        print("Input shape:", self.input_shape)
+        print("Output shape:", self.output_shape)
 
         self.device = X.device
-        self.X_target = X.permute(*(input_dims + self.predict_dims))
-        self.X_target = self.X_target.reshape(*([-1] + self.output_shape)).to(X)
+        self.X_target = get_target(X, self.predict_dims)
 
         self._input_shape_tensor = torch.tensor(self.input_shape, device=self.device, dtype=self.X.dtype)
         self.multipliers = torch.tensor(
@@ -141,9 +142,9 @@ class UniformSampler:
 
     def compute_loss(self, X_pred: Tensor) -> Tensor:
         # Map coords [-1, 1] -> [0, shape-1] integer indices
-        coords_int = ((self.coords + 1) * self.iinput_shape_tensor / 2).floor().long()
+        coords_int = ((self.coords + 1) * self._input_shape_tensor / 2).floor().long()
         linear_idx = (coords_int * self.multipliers).sum(dim=1)
-        target = self.X_flat[linear_idx]
+        target = self.X_target[linear_idx]
 
         dist = (X_pred.float() - target.float())**2
         loss = dist.mean()

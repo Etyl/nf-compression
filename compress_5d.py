@@ -81,7 +81,7 @@ def main(output: str | None, device: str):
 
     X = load_tensor(file_list[0])
 
-    config = yaml.safe_load(open(config_dir / "nf.yml"))
+    config = yaml.safe_load(open(config_dir / "nf_5d.yml"))
     compressor_nf = NFCompressor(config, X.shape)
 
     config = yaml.safe_load(open(config_dir / "wavelet.yml"))
@@ -92,7 +92,7 @@ def main(output: str | None, device: str):
         curr_output = output / X_path.stem
         os.makedirs(curr_output, exist_ok=True)
 
-        X = load_tensor(X_path).to(device, torch.float32)[:-1,:-1,:]
+        X = load_tensor(X_path).to(device, torch.float32)
 
         # wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
         # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")

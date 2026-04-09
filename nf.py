@@ -13,7 +13,7 @@ import numpy as np
 from layers import LAYERS
 from pos_encodings import ENCODINGS
 from sampler import SAMPLERS
-from utils import get_coords
+from utils import get_coords, get_input_shape, get_target
 from clipper import QuantileClipper
 
 
@@ -41,16 +41,16 @@ class NFCompressor:
             output_dim = 1
         else:
             output_dim = prod([input_shape[k] for k in predict_dims])
-        input_dim = prod(input_shape)
+        input_dim = len(input_shape) - len(predict_dims)
         layers = []
 
         encoding = self.config["positional_encoding"]["type"]
         if encoding in ENCODINGS:
             encoding_layer = ENCODINGS[encoding](input_dim, self.config)
             layers.append(encoding_layer)
-            dim = encoding_layer.get_output_dim()
+            output_dim = encoding_layer.get_output_dim()
 
-        layers.append(LAYERS[self.config["model"]["activation"]](dim, hidden_dim, is_first=True))
+        layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True))
         for _ in range(n_layers - 2):
             layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
         layers.append(torch.nn.Linear(hidden_dim, output_dim))
@@ -62,25 +62,26 @@ class NFCompressor:
             predict_dims = self.config["predict_dims"]
             self.coords = get_coords(X.shape, predict_dims)
 
-        X_flat = X.flatten().unsqueeze(-1)
+        X_target = get_target(X, self.config["predict_dims"])
+
         self.model.eval()
         criterion = torch.nn.MSELoss()
         total_loss = 0.0
         max_val = 0.0
 
-        device_type = X_flat.device.type
+        device_type = X_target.device.type
         use_amp = device_type in ['cuda', 'xpu']
 
         with torch.no_grad(), torch.autocast(device_type=device_type, enabled=use_amp):
-            for k in range(0, X_flat.size(0), batch_size):
+            for k in range(0, X_target.size(0), batch_size):
                 coords_batch = self.coords[k:k+batch_size].to(X.device)
-                target = X_flat[k:k+batch_size]
+                target = X_target[k:k+batch_size]
                 output = self.model(coords_batch)
                 loss = criterion(output, target)
                 total_loss += loss.item() * coords_batch.size(0)
                 max_val = max(max_val, target.abs().max().item())
 
-        mse = total_loss / X_flat.size(0)
+        mse = total_loss / X_target.size(0)
         psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
         return {"mse": mse, "psnr": psnr}
 
@@ -89,9 +90,11 @@ class NFCompressor:
         logging = self.config.get("logging", False)
         dtype = get_dtype(self.config["dtype"])
         X_size = prod(X.shape)
+        input_shape = get_input_shape(X.shape, self.config["predict_dims"])
+        input_size = prod(input_shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
-        total_steps = n_epochs * (X_size // batch_size + 1)
+        total_steps = n_epochs * (input_size // batch_size + 1)
 
 
         self.model = self.model.to(X.device)
@@ -147,7 +150,7 @@ class NFCompressor:
             prof.__enter__()
 
         for epoch in range(n_epochs):
-            for k in range(0, X_size, batch_size):
+            for k in range(0, input_size, batch_size):
                 coords_batch = sampler.sample()
 
                 if use_preconditioning:
