@@ -196,11 +196,12 @@ class NFCompressor:
 
         # Save model weights and config
         os.makedirs(output_dir, exist_ok=True)
-        state_dict = self.model.state_dict()
-        params = [p.detach().cpu().numpy() for p in state_dict.values()]
+        state_dict = self.model.to("cpu").state_dict()
+        params = [p.detach().numpy() for p in state_dict.values()]
         torch.save(state_dict, output_dir / "model.pt")
         np.savez_compressed(output_dir / "weights.npz", *params)
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
+        self.model = self.model.to(X.device)
 
         if not self.config.get("logging", False):
             # TODO refactor this
