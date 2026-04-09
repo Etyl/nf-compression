@@ -216,3 +216,4 @@ config_files.yml
 .codex
 *.svg
 *.png
+checkpoints/

@@ -1,0 +1,65 @@
+epochs: 300
+batch_size: 256000
+dtype: float16
+gradient_scaling: true
+profile: false
+logging: false
+predict_dims: [0]
+
+optim:
+  lr: 0.01
+
+clipping:
+  # The method to use for gradient clipping.
+  # "none", "value", "quantile"
+  method: quantile
+  # The maximum norm to use for gradient clipping when using the "value" method.
+  value: 1.0
+  # The quantile to use for gradient clipping when using the "quantile" method.
+  quantile: 0.98
+  # The number of past gradient norms to keep in the history for the "quantile" clipping method.
+  history_length: 200
+
+sampling:
+  # The method to use for sampling when using the soft-mining strategy.
+  # "uniform", "lmc", "multinomial"
+  method: uniform
+  # Sampling loss for the training of the model.
+  # "uniform", "soft-mining"
+  type: soft-mining
+  # The alpha parameter for the soft-mining sampling strategy
+  # alpha = 0 corresponds to hards mining
+  # alpha = 1 corresponds to importance sampling
+  alpha: 0.5
+  # The epsilon-greedy exploration parameter for the sampling strategy.
+  # With probability eps, a random sample is drawn instead of using the sampling strategy.
+  eps: 0.5
+
+
+preconditioning:
+  # Whether to use stochastic preconditioning for the optimization.
+  # If true, the coordinates of the input data are randomly perturbed during training.
+  use: false
+  # The starting blur value for the preconditioning.
+  sigma: 0.02
+  # The number of epochs to use for the warmup phase, during which the blur value is kept constant at the starting value.
+  warmup: 10
+  # The decay factor for the blur value during training.
+  # The blur value will be multiplied by gamma every epoch.
+  gamma: 0.97
+
+positional_encoding:
+  # Positional encoding strategy
+  # "none", "fourrier", "fourrier-gauss"
+  type: "none"
+  # The number of frequencies to use for the positional encoding
+  size: 128
+  # The standard deviation of the Gaussian used for the fourrier-gauss encoding
+  sigma: 10.0
+
+model:
+  # The activation function to use in the model.
+  # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
+  activation: finer
+  hidden_dim: 128
+  n_layers: 3

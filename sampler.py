@@ -16,7 +16,8 @@ class MultinomialSampler:
         self.sampling_alpha = self.config["sampling"]["alpha"]
         self.sampling_method = self.config["sampling"]["method"]
 
-        self.coords = get_coords(X.shape).to(X)
+        predict_dims = config["predict_dims"]
+        self.coords = get_coords(X.shape, predict_dims).to(X)
         self.X_flat = X.flatten().unsqueeze(-1).to(X)
 
         self.weights = 10 * torch.ones(self.X_size).to(X)
@@ -116,24 +117,31 @@ class UniformSampler:
         self.config = config
         self.X_size = prod(X.shape)
         self.shape = X.shape
+        self.predict_dims = config["predict_dims"]
+        self.input_shape = [self.shape[k] for k in range(len(self.shape)) if k not in self.predict_dims]
+        self.output_shape = [self.shape[k] for k in range(len(self.shape)) if k in self.predict_dims]
         self.batch_size = self.config["batch_size"]
+        input_dims = [k for k in range(len(self.shape)) if k not in self.predict_dims]
+
         self.device = X.device
-        self.X_flat = X.flatten().unsqueeze(-1).to(X)
-        self.shape_tensor = torch.tensor(self.shape, device=self.device, dtype=self.X.dtype)
+        self.X_target = X.permute(*(input_dims + self.predict_dims))
+        self.X_target = self.X_target.reshape(*([-1] + self.output_shape)).to(X)
+
+        self._input_shape_tensor = torch.tensor(self.input_shape, device=self.device, dtype=self.X.dtype)
         self.multipliers = torch.tensor(
-            [int(torch.prod(torch.tensor(self.shape[i+1:], dtype=torch.long))) for i in range(len(self.shape))],
+            [int(torch.prod(torch.tensor(self.input_shape[i+1:], dtype=torch.long))) for i in range(len(self.input_shape))],
             device=self.device,
             dtype=torch.long
         )
 
     @torch.no_grad()
     def sample(self) -> Tensor:
-        self.coords = torch.rand((self.batch_size, len(self.shape)), device=self.device) * 2 - 1
+        self.coords = torch.rand((self.batch_size, len(self.input_shape)), device=self.device) * 2 - 1
         return self.coords
 
     def compute_loss(self, X_pred: Tensor) -> Tensor:
         # Map coords [-1, 1] -> [0, shape-1] integer indices
-        coords_int = ((self.coords + 1) * self.shape_tensor / 2).floor().long()
+        coords_int = ((self.coords + 1) * self.iinput_shape_tensor / 2).floor().long()
         linear_idx = (coords_int * self.multipliers).sum(dim=1)
         target = self.X_flat[linear_idx]
 

@@ -4,6 +4,7 @@ dtype: float16
 gradient_scaling: true
 profile: false
 logging: false
+predict_dims: []
 
 optim:
   lr: 0.01

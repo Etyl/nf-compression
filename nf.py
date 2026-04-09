@@ -31,29 +31,36 @@ def get_dtype(dtype_str: str) -> torch.dtype:
 class NFCompressor:
     def __init__(self, config: dict, input_shape: tuple[int]):
         self.config: dict = config
-        self.model: torch.nn.Module = self._get_model(len(input_shape))
+        self.model: torch.nn.Module = self._get_model(input_shape)
 
-    def _get_model(self, dim: int) -> torch.nn.Module:
+    def _get_model(self, input_shape: tuple[int]) -> torch.nn.Module:
         hidden_dim = self.config["model"]["hidden_dim"]
         n_layers = self.config["model"]["n_layers"]
+        predict_dims = self.config["predict_dims"]
+        if len(predict_dims) == 0:
+            output_dim = 1
+        else:
+            output_dim = prod([input_shape[k] for k in predict_dims])
+        input_dim = prod(input_shape)
         layers = []
 
         encoding = self.config["positional_encoding"]["type"]
         if encoding in ENCODINGS:
-            encoding_layer = ENCODINGS[encoding](dim, self.config)
+            encoding_layer = ENCODINGS[encoding](input_dim, self.config)
             layers.append(encoding_layer)
             dim = encoding_layer.get_output_dim()
 
         layers.append(LAYERS[self.config["model"]["activation"]](dim, hidden_dim, is_first=True))
         for _ in range(n_layers - 2):
             layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
-        layers.append(torch.nn.Linear(hidden_dim, 1))
+        layers.append(torch.nn.Linear(hidden_dim, output_dim))
         model = torch.nn.Sequential(*layers)
         return model
 
     def _eval(self, X: Tensor, batch_size: int) -> dict:
         if not hasattr(self, "coords"):
-            self.coords = get_coords(X.shape)
+            predict_dims = self.config["predict_dims"]
+            self.coords = get_coords(X.shape, predict_dims)
 
         X_flat = X.flatten().unsqueeze(-1)
         self.model.eval()
