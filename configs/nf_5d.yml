@@ -1,4 +1,4 @@
-epochs: 300
+epochs: 200
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
@@ -20,7 +20,7 @@ optim:
 clipping:
   # The method to use for gradient clipping.
   # "none", "value", "quantile"
-  method: quantile
+  method: none
   # The maximum norm to use for gradient clipping when using the "value" method.
   value: 1.0
   # The quantile to use for gradient clipping when using the "quantile" method.
@@ -34,7 +34,7 @@ sampling:
   method: uniform
   # Sampling loss for the training of the model.
   # "uniform", "soft-mining"
-  type: soft-mining
+  type: uniform
   # The alpha parameter for the soft-mining sampling strategy
   # alpha = 0 corresponds to hards mining
   # alpha = 1 corresponds to importance sampling
