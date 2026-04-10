@@ -1,6 +1,7 @@
 from collections import defaultdict
 import torch
 from torch import Tensor
+from torch.optim.lr_scheduler import SequentialLR, ConstantLR, LinearLR
 from tqdm import tqdm
 import time
 import yaml
@@ -89,16 +90,33 @@ class NFCompressor:
         profile = self.config.get("profile", False)
         logging = self.config.get("logging", False)
         dtype = get_dtype(self.config["dtype"])
-        X_size = prod(X.shape)
         input_shape = get_input_shape(X.shape, self.config["predict_dims"])
         input_size = prod(input_shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
-        total_steps = n_epochs * (input_size // batch_size + 1)
-
+        steps_per_epoch = (input_size // batch_size + 1)
+        total_steps = n_epochs * steps_per_epoch
 
         self.model = self.model.to(X.device)
         optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
+        lr_scheduler = None
+        lr_scheduler_method = self.config["optim"]["scheduler"]["method"]
+        lr_warmup_steps = self.config["optim"]["scheduler"]["warmup_epochs"] * steps_per_epoch
+        lr_decay_steps = total_steps - lr_warmup_steps
+        if lr_scheduler_method == "linear":
+            lr_scheduler = SequentialLR(
+                optim,
+                schedulers=[
+                    ConstantLR(optim, factor=self.config["optim"]["scheduler"]["start_factor"], total_iters=lr_warmup_steps),
+                    LinearLR(
+                        optim,
+                        start_factor=self.config["optim"]["scheduler"]["start_factor"],
+                        end_factor=self.config["optim"]["scheduler"]["end_factor"],
+                        total_iters=lr_decay_steps
+                    )
+                ],
+                milestones=[lr_warmup_steps]
+            )
 
         clipping_method = self.config["clipping"]["method"]
         if clipping_method == "none":
@@ -175,6 +193,8 @@ class NFCompressor:
 
                 scaler.step(optim)
                 scaler.update()
+                if lr_scheduler is not None:
+                    lr_scheduler.step()
 
                 if profile:
                     prof.step()

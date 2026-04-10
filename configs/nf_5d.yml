@@ -8,6 +8,14 @@ predict_dims: [0]
 
 optim:
   lr: 0.003
+  scheduler:
+    # The learning rate scheduler to use during training.
+    # "none", "warmup", "cosine"
+    method: linear
+    # The number of epochs to use for the learning rate warmup phase.
+    warmup_epochs: 30
+    start_factor: 1.0
+    end_factor: 0.0
 
 clipping:
   # The method to use for gradient clipping.

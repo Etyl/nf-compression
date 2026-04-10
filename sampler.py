@@ -121,9 +121,6 @@ class UniformSampler:
         self.input_shape = get_input_shape(self.shape, self.predict_dims)
         self.output_shape = [self.shape[k] for k in range(len(self.shape)) if k in self.predict_dims]
         self.batch_size = self.config["batch_size"]
-        print("Predict dims:", self.predict_dims)
-        print("Input shape:", self.input_shape)
-        print("Output shape:", self.output_shape)
 
         self.device = X.device
         self.X_target = get_target(X, self.predict_dims)

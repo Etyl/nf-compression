@@ -17,7 +17,7 @@ def get_files(file_config: dict) -> list[pathlib.Path]:
     dir_path = pathlib.Path(file_config["5d_dir"])
     dir_path = dir_path / "mu000"
     files = sorted(dir_path.glob("*.h5"))
-    files = list(filter(lambda x: "n0" in x.stem, files))
+    files = list(filter(lambda x: "n1" in x.stem, files))
     return files
 
 
