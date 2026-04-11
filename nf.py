@@ -1,6 +1,7 @@
 from collections import defaultdict
 import torch
 from torch import Tensor
+from torch.optim.lr_scheduler import SequentialLR, ConstantLR, LinearLR
 from tqdm import tqdm
 import time
 import yaml
@@ -13,7 +14,7 @@ import numpy as np
 from layers import LAYERS
 from pos_encodings import ENCODINGS
 from sampler import SAMPLERS
-from utils import get_coords
+from utils import get_coords, get_input_shape, get_target
 from clipper import QuantileClipper
 
 
@@ -31,49 +32,57 @@ def get_dtype(dtype_str: str) -> torch.dtype:
 class NFCompressor:
     def __init__(self, config: dict, input_shape: tuple[int]):
         self.config: dict = config
-        self.model: torch.nn.Module = self._get_model(len(input_shape))
+        self.model: torch.nn.Module = self._get_model(input_shape)
 
-    def _get_model(self, dim: int) -> torch.nn.Module:
+    def _get_model(self, input_shape: tuple[int]) -> torch.nn.Module:
         hidden_dim = self.config["model"]["hidden_dim"]
         n_layers = self.config["model"]["n_layers"]
+        predict_dims = self.config["predict_dims"]
+        if len(predict_dims) == 0:
+            output_dim = 1
+        else:
+            output_dim = prod([input_shape[k] for k in predict_dims])
+        input_dim = len(input_shape) - len(predict_dims)
         layers = []
 
         encoding = self.config["positional_encoding"]["type"]
         if encoding in ENCODINGS:
-            encoding_layer = ENCODINGS[encoding](dim, self.config)
+            encoding_layer = ENCODINGS[encoding](input_dim, self.config)
             layers.append(encoding_layer)
-            dim = encoding_layer.get_output_dim()
+            output_dim = encoding_layer.get_output_dim()
 
-        layers.append(LAYERS[self.config["model"]["activation"]](dim, hidden_dim, is_first=True))
+        layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True))
         for _ in range(n_layers - 2):
             layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
-        layers.append(torch.nn.Linear(hidden_dim, 1))
+        layers.append(torch.nn.Linear(hidden_dim, output_dim))
         model = torch.nn.Sequential(*layers)
         return model
 
     def _eval(self, X: Tensor, batch_size: int) -> dict:
         if not hasattr(self, "coords"):
-            self.coords = get_coords(X.shape)
+            predict_dims = self.config["predict_dims"]
+            self.coords = get_coords(X.shape, predict_dims)
 
-        X_flat = X.flatten().unsqueeze(-1)
+        X_target = get_target(X, self.config["predict_dims"])
+
         self.model.eval()
         criterion = torch.nn.MSELoss()
         total_loss = 0.0
         max_val = 0.0
 
-        device_type = X_flat.device.type
+        device_type = X_target.device.type
         use_amp = device_type in ['cuda', 'xpu']
 
         with torch.no_grad(), torch.autocast(device_type=device_type, enabled=use_amp):
-            for k in range(0, X_flat.size(0), batch_size):
+            for k in range(0, X_target.size(0), batch_size):
                 coords_batch = self.coords[k:k+batch_size].to(X.device)
-                target = X_flat[k:k+batch_size]
+                target = X_target[k:k+batch_size]
                 output = self.model(coords_batch)
                 loss = criterion(output, target)
                 total_loss += loss.item() * coords_batch.size(0)
                 max_val = max(max_val, target.abs().max().item())
 
-        mse = total_loss / X_flat.size(0)
+        mse = total_loss / X_target.size(0)
         psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
         return {"mse": mse, "psnr": psnr}
 
@@ -81,14 +90,33 @@ class NFCompressor:
         profile = self.config.get("profile", False)
         logging = self.config.get("logging", False)
         dtype = get_dtype(self.config["dtype"])
-        X_size = prod(X.shape)
+        input_shape = get_input_shape(X.shape, self.config["predict_dims"])
+        input_size = prod(input_shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
-        total_steps = n_epochs * (X_size // batch_size + 1)
-
+        steps_per_epoch = (input_size // batch_size + 1)
+        total_steps = n_epochs * steps_per_epoch
 
         self.model = self.model.to(X.device)
         optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
+        lr_scheduler = None
+        lr_scheduler_method = self.config["optim"]["scheduler"]["method"]
+        lr_warmup_steps = self.config["optim"]["scheduler"]["warmup_epochs"] * steps_per_epoch
+        lr_decay_steps = total_steps - lr_warmup_steps
+        if lr_scheduler_method == "linear":
+            lr_scheduler = SequentialLR(
+                optim,
+                schedulers=[
+                    ConstantLR(optim, factor=self.config["optim"]["scheduler"]["start_factor"], total_iters=lr_warmup_steps),
+                    LinearLR(
+                        optim,
+                        start_factor=self.config["optim"]["scheduler"]["start_factor"],
+                        end_factor=self.config["optim"]["scheduler"]["end_factor"],
+                        total_iters=lr_decay_steps
+                    )
+                ],
+                milestones=[lr_warmup_steps]
+            )
 
         clipping_method = self.config["clipping"]["method"]
         if clipping_method == "none":
@@ -140,7 +168,7 @@ class NFCompressor:
             prof.__enter__()
 
         for epoch in range(n_epochs):
-            for k in range(0, X_size, batch_size):
+            for k in range(0, input_size, batch_size):
                 coords_batch = sampler.sample()
 
                 if use_preconditioning:
@@ -165,6 +193,8 @@ class NFCompressor:
 
                 scaler.step(optim)
                 scaler.update()
+                if lr_scheduler is not None:
+                    lr_scheduler.step()
 
                 if profile:
                     prof.step()
@@ -189,10 +219,12 @@ class NFCompressor:
 
         # Save model weights and config
         os.makedirs(output_dir, exist_ok=True)
-        state_dict = self.model.state_dict()
-        params = [p.detach().cpu().numpy() for p in state_dict.values()]
+        state_dict = self.model.to("cpu").state_dict()
+        params = [p.detach().numpy() for p in state_dict.values()]
+        torch.save(state_dict, output_dir / "model.pt")
         np.savez_compressed(output_dir / "weights.npz", *params)
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
+        self.model = self.model.to(X.device)
 
         if not self.config.get("logging", False):
             # TODO refactor this
