@@ -13,17 +13,27 @@ from nf import NFCompressor
 from wavelet import WaveletCompressor
 
 
-def get_files(file_config: dict) -> list[pathlib.Path]:
+MU = 51
+N = 0
+
+def get_files(file_config: dict, mu: int, n: int) -> list[pathlib.Path]:
     dir_path = pathlib.Path(file_config["5d_dir"])
-    dir_path = dir_path / "mu000"
+    dir_path = dir_path / f"mu{mu:03d}"
     files = sorted(dir_path.glob("*.h5"))
-    files = list(filter(lambda x: "n1" in x.stem, files))
+    files = list(filter(lambda x: f"n{n}" in x.stem, files))
     return files
 
 
 def load_tensor(path: pathlib.Path) -> Tensor:
     with h5py.File(path, "r") as f:
         return torch.from_numpy(f["values"][:]).to(torch.float32)
+
+
+def reconstruct_tensor(tensors: list[Tensor]) -> Tensor:
+    assert len(tensors) == 4, "Expected 4 tensors for 2x2 stitching"
+    row1 = torch.cat([tensors[2], tensors[3]], dim=-1)
+    row2 = torch.cat([tensors[0], tensors[1]], dim=-1)
+    return torch.cat([row1, row2], dim=-2)
 
 
 def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Path):
@@ -77,9 +87,12 @@ def main(output: str | None, device: str):
     os.makedirs(output, exist_ok=True)
     config_files = yaml.safe_load(open(config_files))
 
-    file_list = get_files(config_files)
+    file_list = get_files(config_files, mu=MU, n=N)
 
-    X = load_tensor(file_list[0])
+    print("Loading tensors...")
+    tensors = [load_tensor(path) for path in file_list]
+    print("Processing files...")
+    X = reconstruct_tensor(tensors).to(device, torch.float32)
 
     config = yaml.safe_load(open(config_dir / "nf_5d.yml"))
     compressor_nf = NFCompressor(config, X.shape)
@@ -87,20 +100,16 @@ def main(output: str | None, device: str):
     config = yaml.safe_load(open(config_dir / "wavelet.yml"))
     compressor_wavelet = WaveletCompressor(config)
 
-    for X_path in file_list[:1]:
-        print(f"Processing file: {X_path.stem}")
-        curr_output = output / X_path.stem
-        os.makedirs(curr_output, exist_ok=True)
+    curr_output = output / f"mu{MU:03d}_n{N}"
+    os.makedirs(curr_output, exist_ok=True)
 
-        X = load_tensor(X_path).to(device, torch.float32)
+    # wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
+    # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
+    # print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
 
-        # wavelet_metrics, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
-        # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
-        # print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
-
-        nf_metrics, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
-        save_metrics(nf_metrics, nf_metrics_eval, curr_output / "nf")
-        print(f"NF compression: {nf_metrics_eval['mse'][-1]:.6f} MSE, {nf_metrics_eval['psnr'][-1]:.2f} PSNR")
+    nf_metrics, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
+    save_metrics(nf_metrics, nf_metrics_eval, curr_output / "nf")
+    print(f"NF compression: {nf_metrics_eval['mse'][-1]:.6f} MSE, {nf_metrics_eval['psnr'][-1]:.2f} PSNR")
 
 
 if __name__ == "__main__":
