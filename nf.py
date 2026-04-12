@@ -1,6 +1,7 @@
 from collections import defaultdict
 import torch
 from torch import Tensor
+from torch import nn
 from torch.optim.lr_scheduler import SequentialLR, ConstantLR, LinearLR
 from tqdm import tqdm
 import time
@@ -29,12 +30,10 @@ def get_dtype(dtype_str: str) -> torch.dtype:
         raise ValueError(f"Unsupported dtype: {dtype_str}")
 
 
-class NFCompressor:
+class NeuralField(nn.Module):
     def __init__(self, config: dict, input_shape: tuple[int]):
+        super().__init__()
         self.config: dict = config
-        self.model: torch.nn.Module = self._get_model(input_shape)
-
-    def _get_model(self, input_shape: tuple[int]) -> torch.nn.Module:
         hidden_dim = self.config["model"]["hidden_dim"]
         n_layers = self.config["model"]["n_layers"]
         predict_dims = self.config["predict_dims"]
@@ -54,9 +53,21 @@ class NFCompressor:
         layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True))
         for _ in range(n_layers - 2):
             layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
-        layers.append(torch.nn.Linear(hidden_dim, output_dim))
-        model = torch.nn.Sequential(*layers)
-        return model
+        self.model = torch.nn.Sequential(*layers)
+        self.final_layer = torch.nn.Linear(hidden_dim, output_dim)
+
+    def forward(self, x: Tensor, return_features: bool = False) -> Tensor:
+        if return_features:
+            features = self.model(x)
+            return self.final_layer(features), features
+        else:
+            return self.final_layer(self.model(x))
+
+
+class NFCompressor:
+    def __init__(self, config: dict, input_shape: tuple[int]):
+        self.config: dict = config
+        self.model: NeuralField = NeuralField(config, input_shape)
 
     def _eval(self, X: Tensor, batch_size: int) -> dict:
         if not hasattr(self, "coords"):
@@ -94,7 +105,11 @@ class NFCompressor:
         input_size = prod(input_shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
-        steps_per_epoch = (input_size // batch_size + 1)
+        if batch_size <= 0:
+            batch_size = input_size
+            steps_per_epoch = 1
+        else:
+            steps_per_epoch = (input_size // batch_size + 1)
         total_steps = n_epochs * steps_per_epoch
 
         self.model = self.model.to(X.device)
@@ -137,7 +152,9 @@ class NFCompressor:
         sampling_method = self.config["sampling"]["method"]
         if sampling_method not in SAMPLERS:
             raise ValueError(f"Unsupported sampling method: {sampling_method}")
-        sampler = SAMPLERS[self.config["sampling"]["method"]](X, self.config)
+        if batch_size >= input_size:
+            sampling_method = "gd"
+        sampler = SAMPLERS[sampling_method](X, self.config)
 
         # Preconditioning
         use_preconditioning = self.config["preconditioning"]["use"]

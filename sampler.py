@@ -155,8 +155,31 @@ class UniformSampler:
         return loss
 
 
+class GDSampler:
+    def __init__(self, X: Tensor, config: dict):
+        self.X = X
+        self.config = config
+        self.shape = X.shape
+        self.predict_dims = config["predict_dims"]
+
+        self.device = X.device
+        self.X_target = get_target(X, self.predict_dims).float()
+        self.coords = get_coords(X.shape, self.predict_dims).to(X)
+
+    @torch.no_grad()
+    def sample(self) -> Tensor:
+        return self.coords
+
+    def compute_loss(self, X_pred: Tensor) -> Tensor:
+        dist = (X_pred.float() - self.X_target)**2
+        loss = dist.mean()
+        return loss
+
+
+
 SAMPLERS = {
     "multinomial": MultinomialSampler,
     "lmc": LMCSampler,
-    "uniform": UniformSampler
+    "uniform": UniformSampler,
+    "gd": GDSampler
 }
