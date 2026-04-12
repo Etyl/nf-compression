@@ -11,6 +11,7 @@ class MultinomialSampler:
         self.config = config
         self.X_size = prod(X.shape)
         self.batch_size = self.config["batch_size"]
+        self.block_size = 128
 
         self.sampling_type = self.config["sampling"]["type"]
         self.sampling_alpha = self.config["sampling"]["alpha"]
@@ -30,7 +31,13 @@ class MultinomialSampler:
     def sample(self) -> Tensor:
         # Since the data is large, we sample with replacement for performance
         idx_uniform = torch.randint(0, self.X_size, (self.sampling_size_uniform,), device=self.X_flat.device)
-        idx_weighted = torch.multinomial(self.weights, self.sampling_size_weighted, replacement=True)
+
+        block_samples = self.sampling_size_weighted // self.block_size
+        weights_block = self.weights.view(self.block_size, -1)
+        idx_block = torch.multinomial(weights_block, block_samples, replacement=True)
+        idx_weighted = idx_block + torch.arange(0, block_samples * self.block_size, block_samples, device=self.X_flat.device).unsqueeze(1)
+        idx_weighted = idx_weighted.flatten()
+
         self.idx = torch.cat([idx_uniform, idx_weighted])
 
         coords_batch = self.coords[self.idx]

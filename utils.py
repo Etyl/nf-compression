@@ -18,5 +18,6 @@ def get_target(X: Tensor, predict_dims: list[int]) -> Tensor:
     shape = X.shape
     input_dims = [k for k in range(len(shape)) if k not in predict_dims]
     X_target = X.permute(*(input_dims + predict_dims))
-    X_target = X_target.reshape(*([-1] + [shape[k] for k in predict_dims])).to(X)
+    output_dim = [shape[k] for k in predict_dims] if len(predict_dims) > 0 else [1]
+    X_target = X_target.reshape(*([-1] + output_dim)).to(X)
     return X_target

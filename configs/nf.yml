@@ -1,4 +1,4 @@
-epochs: 300
+epochs: 20
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
@@ -8,6 +8,14 @@ predict_dims: []
 
 optim:
   lr: 0.01
+  scheduler:
+    # The learning rate scheduler to use during training.
+    # "none", "linear"
+    method: none
+    # The number of epochs to use for the learning rate warmup phase.
+    warmup_epochs: 100
+    start_factor: 1.0
+    end_factor: 0.0
 
 clipping:
   # The method to use for gradient clipping.
@@ -16,7 +24,7 @@ clipping:
   # The maximum norm to use for gradient clipping when using the "value" method.
   value: 1.0
   # The quantile to use for gradient clipping when using the "quantile" method.
-  quantile: 0.98
+  quantile: 0.95
   # The number of past gradient norms to keep in the history for the "quantile" clipping method.
   history_length: 200
 
@@ -26,15 +34,14 @@ sampling:
   method: uniform
   # Sampling loss for the training of the model.
   # "uniform", "soft-mining"
-  type: soft-mining
+  type: uniform
   # The alpha parameter for the soft-mining sampling strategy
   # alpha = 0 corresponds to hards mining
   # alpha = 1 corresponds to importance sampling
-  alpha: 0.5
+  alpha: 0.0
   # The epsilon-greedy exploration parameter for the sampling strategy.
   # With probability eps, a random sample is drawn instead of using the sampling strategy.
   eps: 0.5
-
 
 preconditioning:
   # Whether to use stochastic preconditioning for the optimization.

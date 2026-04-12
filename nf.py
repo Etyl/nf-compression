@@ -191,9 +191,11 @@ class NFCompressor:
                 elif clipping_method == "value":
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=clipping_value)
 
+                prev_scale = scaler.get_scale()
                 scaler.step(optim)
                 scaler.update()
-                if lr_scheduler is not None:
+                optimizer_stepped = (not use_grad_scaler) or (scaler.get_scale() >= prev_scale)
+                if lr_scheduler is not None and optimizer_stepped:
                     lr_scheduler.step()
 
                 if profile:
