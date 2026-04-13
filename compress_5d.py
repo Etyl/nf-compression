@@ -13,7 +13,7 @@ from nf import NFCompressor
 from wavelet import WaveletCompressor
 
 
-MU = 51
+MU = 0
 N = 0
 
 def get_files(file_config: dict, mu: int, n: int) -> list[pathlib.Path]:
@@ -93,11 +93,15 @@ def main(output: str | None, device: str):
     tensors = [load_tensor(path) for path in file_list]
     print("Processing files...")
     X = reconstruct_tensor(tensors).to(device, torch.float32)
+    scale = X.abs().max().item()
+    X = X / scale
 
     config = yaml.safe_load(open(config_dir / "nf_5d.yml"))
+    config["scale"] = scale
     compressor_nf = NFCompressor(config, X.shape)
 
     config = yaml.safe_load(open(config_dir / "wavelet.yml"))
+    config["scale"] = scale
     compressor_wavelet = WaveletCompressor(config)
 
     curr_output = output / f"mu{MU:03d}_n{N}"
