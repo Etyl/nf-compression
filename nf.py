@@ -97,11 +97,32 @@ class NFCompressor:
         psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
         return {"mse": mse, "psnr": psnr}
 
+    def reconstruct(self, batch_size: int = None) -> Tensor:
+        if not hasattr(self, "coords"):
+            raise ValueError("Model has not been evaluated yet. Call _eval() before reconstructing.")
+
+        if batch_size is None:
+            batch_size = self.config["batch_size"]
+            if batch_size <= 0:
+                batch_size = self.coords.shape[0]
+
+        device = self.model.parameters().__next__().device
+        X_hat = torch.zeros_like(self.coords[:, 0]).to(device)
+        use_amp = device.type in ['cuda', 'xpu']
+
+        with torch.no_grad(), torch.autocast(device_type=device.type, enabled=use_amp):
+            for k in range(0, self.coords.shape[0], batch_size):
+                coords_batch = self.coords[k:k+batch_size].to(device)
+                X_hat[k:k+batch_size] = self.model(coords_batch).squeeze()
+
+        return X_hat.reshape(self.input_shape)
+
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
         profile = self.config.get("profile", False)
         logging = self.config.get("logging", False)
         dtype = get_dtype(self.config["dtype"])
         input_shape = get_input_shape(X.shape, self.config["predict_dims"])
+        self.input_shape = input_shape
         input_size = prod(input_shape)
         n_epochs = self.config["epochs"]
         batch_size = self.config["batch_size"]
