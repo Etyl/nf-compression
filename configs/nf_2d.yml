@@ -46,7 +46,7 @@ sampling:
 preconditioning:
   # Whether to use stochastic preconditioning for the optimization.
   # If true, the coordinates of the input data are randomly perturbed during training.
-  use: true
+  use: false
   # The starting blur value for the preconditioning.
   sigma: 0.02
 
@@ -63,5 +63,6 @@ model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", or "gelu".
   activation: finer
-  hidden_dim: 256
-  n_layers: 4
+  gate: sigmoid
+  hidden_dim: 128
+  n_layers: 5

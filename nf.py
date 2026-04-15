@@ -50,9 +50,11 @@ class NeuralField(nn.Module):
             layers.append(encoding_layer)
             output_dim = encoding_layer.get_output_dim()
 
-        layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True))
+        gate_type = self.config["model"]["gate"]
+
+        layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True, gate=gate_type))
         for _ in range(n_layers - 2):
-            layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
+            layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim, gate=gate_type))
         self.model = torch.nn.Sequential(*layers)
         self.final_layer = torch.nn.Linear(hidden_dim, output_dim)
 

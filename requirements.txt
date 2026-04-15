@@ -7,4 +7,3 @@ matplotlib
 h5py
 PyWavelets
 numpy
-opencv-python
