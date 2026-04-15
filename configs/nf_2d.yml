@@ -1,5 +1,5 @@
-epochs: 500
-batch_size: 256000
+epochs: 2000
+batch_size: -1
 dtype: float16
 gradient_scaling: true
 profile: false
@@ -13,7 +13,7 @@ optim:
     # "none", "linear"
     method: none
     # The number of epochs to use for the learning rate warmup phase.
-    warmup_epochs: 100
+    warmup_epochs: 200
     start_factor: 1.0
     end_factor: 0.0
 
@@ -46,14 +46,9 @@ sampling:
 preconditioning:
   # Whether to use stochastic preconditioning for the optimization.
   # If true, the coordinates of the input data are randomly perturbed during training.
-  use: false
+  use: true
   # The starting blur value for the preconditioning.
   sigma: 0.02
-  # The number of epochs to use for the warmup phase, during which the blur value is kept constant at the starting value.
-  warmup: 10
-  # The decay factor for the blur value during training.
-  # The blur value will be multiplied by gamma every epoch.
-  gamma: 0.97
 
 positional_encoding:
   # Positional encoding strategy
@@ -66,7 +61,7 @@ positional_encoding:
 
 model:
   # The activation function to use in the model.
-  # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
+  # "relu", "silu", "sine", "finer", or "gelu".
   activation: finer
   hidden_dim: 256
   n_layers: 4

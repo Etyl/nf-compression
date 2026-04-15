@@ -58,8 +58,11 @@ class NeuralField(nn.Module):
 
     def forward(self, x: Tensor, return_features: bool = False) -> Tensor:
         if return_features:
-            features = self.model(x)
-            return self.final_layer(features), features
+            features = []
+            for layer in self.model:
+                x = layer(x)
+                features.append(x)
+            return self.final_layer(x), features
         else:
             return self.final_layer(self.model(x))
 
@@ -97,9 +100,10 @@ class NFCompressor:
         psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
         return {"mse": mse, "psnr": psnr}
 
-    def reconstruct(self, batch_size: int = None) -> Tensor:
+    def reconstruct(self, input_shape: tuple[int], batch_size: int = None) -> Tensor:
         if not hasattr(self, "coords"):
-            raise ValueError("Model has not been evaluated yet. Call _eval() before reconstructing.")
+            predict_dims = self.config["predict_dims"]
+            self.coords = get_coords(input_shape, predict_dims)
 
         if batch_size is None:
             batch_size = self.config["batch_size"]
@@ -115,7 +119,7 @@ class NFCompressor:
                 coords_batch = self.coords[k:k+batch_size].to(device)
                 X_hat[k:k+batch_size] = self.model(coords_batch).squeeze()
 
-        return X_hat.reshape(self.input_shape)
+        return X_hat.reshape(input_shape)
 
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
         profile = self.config.get("profile", False)
@@ -180,8 +184,7 @@ class NFCompressor:
         # Preconditioning
         use_preconditioning = self.config["preconditioning"]["use"]
         preconditioning_sigma = self.config["preconditioning"]["sigma"]
-        preconditioning_gamma = self.config["preconditioning"]["gamma"]
-        preconditioning_warmup = self.config["preconditioning"]["warmup"]
+        preconditioning_end = total_steps // 3
 
         metrics = defaultdict(list)
         eval_metrics = defaultdict(list)
@@ -205,15 +208,14 @@ class NFCompressor:
             )
             prof.__enter__()
 
+        current_step = 0
         for epoch in range(n_epochs):
             for k in range(0, input_size, batch_size):
                 coords_batch = sampler.sample()
 
-                if use_preconditioning:
+                if use_preconditioning and current_step < preconditioning_end:
+                    preconditioning_sigma *= 0.98
                     coords_batch = coords_batch + preconditioning_sigma * torch.randn_like(coords_batch)
-
-                    if epoch >= preconditioning_warmup:
-                        preconditioning_sigma *= preconditioning_gamma
 
                 optim.zero_grad(set_to_none=True)
 

@@ -1,3 +1,4 @@
+import cv2
 import torch
 from torch import Tensor
 import yaml
@@ -69,19 +70,19 @@ def main(output: str | None, device: str):
     os.makedirs(output, exist_ok=True)
     config_files = yaml.safe_load(open(config_files))
 
-    file_path = pathlib.Path(config_files["2d_dir"]) / "blob_dwi" / "data_TOKAM_run_00.h5"
+    file_path = pathlib.Path(config_files["2d_dir"]) / "blob_i" / "data_TOKAM_run_00.h5"
 
     X = load_tensor(file_path)
     X = X[500]
     X = X.to(device, torch.float32)
-    mean = X.mean().item()
-    X = X - mean
+    min_val = X.min().item()
+    X = X - min_val
     scale = X.abs().max().item()
     X = X / scale
 
     config = yaml.safe_load(open(config_dir / "nf_2d.yml"))
     config["scale"] = scale
-    config["mean"] = mean
+    config["min_val"] = min_val
     compressor_nf = NFCompressor(config, X.shape)
 
     curr_output = output / f"timestep{TIMESTEP}"
@@ -91,7 +92,7 @@ def main(output: str | None, device: str):
     save_metrics(nf_metrics, nf_metrics_eval, curr_output / "nf")
     print(f"NF compression: {nf_metrics_eval['mse'][-1]:.6f} MSE, {nf_metrics_eval['psnr'][-1]:.2f} PSNR")
 
-    X_hat = compressor_nf.reconstruct()
+    X_hat = compressor_nf.reconstruct(X.shape)
 
     plt.figure(figsize=(12, 6))
     plt.subplot(1, 2, 1)
@@ -105,7 +106,6 @@ def main(output: str | None, device: str):
     plt.tight_layout()
     plt.savefig(curr_output / "reconstruction.png")
     plt.close()
-
 
 
 if __name__ == "__main__":
