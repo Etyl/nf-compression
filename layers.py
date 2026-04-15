@@ -127,10 +127,8 @@ class FinerLayer(nn.Module):
         hbs=None,
         alphaType=None,
         alphaReqGrad=False,
-        gate="none"
     ):
         super().__init__()
-        self.gate = gate
         self.omega = omega
         self.alphaType = alphaType
         self.alphaReqGrad = alphaReqGrad
@@ -141,31 +139,9 @@ class FinerLayer(nn.Module):
         # init bias
         init_bias_cond(self.linear, fbs, is_first)
 
-        # TODO refactor this outside for other activation functions
-        if gate == "sigmoid":
-            self.linear_gate = nn.Sequential(
-                nn.Linear(in_features, out_features, bias=bias),
-                nn.Sigmoid()
-            )
-        elif gate == "hardsigmoid":
-            self.linear_gate = nn.Sequential(
-                nn.Linear(in_features, out_features, bias=bias),
-                nn.Hardsigmoid()
-            )
-        elif gate == "linear":
-            self.linear_gate = nn.Linear(in_features, out_features, bias=bias)
-        elif gate == "none":
-            self.linear_gate = None
-        else:
-            raise ValueError(f"Unsupported gate type: {gate}")
-
     def forward(self, x):
         wx_b = self.linear(x)
-        wx_b = finer_activation(wx_b, self.omega)
-        if self.linear_gate is not None:
-            gate = torch.sigmoid(self.linear_gate(x))
-            wx_b = wx_b * gate
-        return wx_b
+        return finer_activation(wx_b, self.omega)
 
 
 LAYERS: dict[str, nn.Module] = {

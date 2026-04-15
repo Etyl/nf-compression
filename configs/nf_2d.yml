@@ -11,9 +11,9 @@ optim:
   scheduler:
     # The learning rate scheduler to use during training.
     # "none", "linear"
-    method: none
+    method: linear
     # The number of epochs to use for the learning rate warmup phase.
-    warmup_epochs: 200
+    warmup_epochs: 500
     start_factor: 1.0
     end_factor: 0.0
 

@@ -52,21 +52,57 @@ class NeuralField(nn.Module):
 
         gate_type = self.config["model"]["gate"]
 
-        layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True, gate=gate_type))
+        layers.append(LAYERS[self.config["model"]["activation"]](input_dim, hidden_dim, is_first=True))
         for _ in range(n_layers - 2):
-            layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim, gate=gate_type))
-        self.model = torch.nn.Sequential(*layers)
+            layers.append(LAYERS[self.config["model"]["activation"]](hidden_dim, hidden_dim))
+
+        self.layers = nn.ModuleList(layers)
+
+        if gate_type == "none":
+            self.gates = None
+        else:
+            gates = []
+            if gate_type == "sigmoid":
+                gate_activation = nn.Sigmoid()
+            elif gate_type == "hardsigmoid":
+                gate_activation = nn.Hardsigmoid()
+            elif gate_type == "linear":
+                gate_activation = None
+            else:
+                raise ValueError(f"Unsupported gate type: {gate_type}")
+            gates.append(
+                nn.Sequential(
+                    nn.Linear(input_dim, hidden_dim),
+                    gate_activation
+                ) if gate_activation is not None else nn.Linear(input_dim, hidden_dim)
+            )
+            for _ in range(n_layers - 2):
+                gates.append(
+                    nn.Sequential(
+                        nn.Linear(hidden_dim, hidden_dim),
+                        gate_activation
+                    ) if gate_activation is not None else nn.Linear(hidden_dim, hidden_dim)
+                )
+            self.gates = nn.ModuleList(gates)
+
         self.final_layer = torch.nn.Linear(hidden_dim, output_dim)
 
     def forward(self, x: Tensor, return_features: bool = False) -> Tensor:
-        if return_features:
-            features = []
-            for layer in self.model:
-                x = layer(x)
+        features = []
+        for k in range(len(self.layers)):
+            if self.gates is None:
+                x = self.layers[k](x)
+            else:
+                x = self.layers[k](x) * self.gates[k](x)
+
+            if return_features:
                 features.append(x)
+
+        if return_features:
             return self.final_layer(x), features
         else:
-            return self.final_layer(self.model(x))
+            return self.final_layer(x)
+
 
 
 class NFCompressor:
