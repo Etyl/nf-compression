@@ -149,7 +149,11 @@ class NFCompressor:
                 batch_size = self.coords.shape[0]
 
         device = self.model.parameters().__next__().device
-        X_hat = torch.zeros_like(self.coords[:, 0]).to(device)
+        output_shape = [self.coords.shape[0]]
+        if len(self.config["predict_dims"]) > 0:
+            pred_dim = prod([input_shape[k] for k in self.config["predict_dims"]])
+            output_shape = output_shape + [pred_dim]
+        X_hat = torch.zeros(output_shape).to(device)
         use_amp = device.type in ['cuda', 'xpu']
 
         with torch.no_grad(), torch.autocast(device_type=device.type, enabled=use_amp):
