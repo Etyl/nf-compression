@@ -75,7 +75,7 @@ def init_weights_cond(init_method, linear, omega=1, c=1, is_first=False):
 
 
 def init_bias_cond(linear, fbs=None, is_first=True):
-    if is_first and fbs != None:
+    if is_first and fbs is not None:
         init_bias(linear, fbs)
     ## Default: Pytorch initialization
 
@@ -141,7 +141,18 @@ class FinerLayer(nn.Module):
         # init bias
         init_bias_cond(self.linear, fbs, is_first)
 
+        # TODO refactor this outside for other activation functions
         if gate == "sigmoid":
+            self.linear_gate = nn.Sequential(
+                nn.Linear(in_features, out_features, bias=bias),
+                nn.Sigmoid()
+            )
+        elif gate == "hardsigmoid":
+            self.linear_gate = nn.Sequential(
+                nn.Linear(in_features, out_features, bias=bias),
+                nn.Hardsigmoid()
+            )
+        elif gate == "linear":
             self.linear_gate = nn.Linear(in_features, out_features, bias=bias)
         elif gate == "none":
             self.linear_gate = None

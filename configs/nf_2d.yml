@@ -1,4 +1,4 @@
-epochs: 2000
+epochs: 1000
 batch_size: -1
 dtype: float16
 gradient_scaling: true
@@ -20,7 +20,7 @@ optim:
 clipping:
   # The method to use for gradient clipping.
   # "none", "value", "quantile"
-  method: quantile
+  method: none
   # The maximum norm to use for gradient clipping when using the "value" method.
   value: 1.0
   # The quantile to use for gradient clipping when using the "quantile" method.
@@ -63,6 +63,8 @@ model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", or "gelu".
   activation: finer
-  gate: sigmoid
+  # The gating mechanism to use in the model.
+  # "none", "linear", "sigmoid", or "hardsigmoid".
+  gate: linear
   hidden_dim: 128
   n_layers: 5
