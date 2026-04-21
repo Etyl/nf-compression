@@ -132,8 +132,8 @@ class UniformSampler:
         self.device = X.device
         self.X_target = get_target(X, self.predict_dims)
 
-        self._input_shape_tensor = torch.tensor(self.input_shape, device=self.device, dtype=self.X.dtype)
-        self.multipliers = torch.tensor(
+        self._input_shape_tensor = torch.tensor(self.input_shape, device=self.device, dtype=self.X.dtype).unsqueeze(0)
+        self._multipliers = torch.tensor(
             [int(torch.prod(torch.tensor(self.input_shape[i+1:], dtype=torch.long))) for i in range(len(self.input_shape))],
             device=self.device,
             dtype=torch.long
@@ -141,14 +141,17 @@ class UniformSampler:
 
     @torch.no_grad()
     def sample(self) -> Tensor:
-        self.coords = torch.rand((self.batch_size, len(self.input_shape)), device=self.device) * 2 - 1
+        self.idx = torch.empty((self.batch_size, len(self.input_shape)), dtype=torch.long, device=self.device)
+        for i, dim in enumerate(self.input_shape):
+            self.idx[:, i] = torch.randint(0, dim, (self.batch_size,), device=self.device)
+
+        self.coords = self.idx / self._input_shape_tensor
+        self.coords = self.coords * 2 - 1
         return self.coords
 
     def compute_loss(self, X_pred: Tensor) -> Tensor:
-        # Map coords [-1, 1] -> [0, shape-1] integer indices
-        coords_int = ((self.coords + 1) * self._input_shape_tensor / 2).floor().long()
-        linear_idx = (coords_int * self.multipliers).sum(dim=1)
-        target = self.X_target[linear_idx]
+        flat_idx = (self.idx * self._multipliers).sum(dim=1)
+        target = self.X_target[flat_idx]
 
         dist = (X_pred.float() - target.float())**2
         loss = dist.mean()
