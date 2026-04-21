@@ -1,5 +1,6 @@
 import os
 import pathlib
+import time
 
 import torch
 import pywt
@@ -14,13 +15,16 @@ class WaveletCompressor:
     def compress(self, X_tensor: torch.Tensor, output_dir: pathlib.Path) -> tuple[dict, dict]:
         # Move to CPU + numpy
         X = X_tensor.detach().cpu().numpy()
+        t0 = time.perf_counter()
 
         # Wavelet decomposition (nD)
         wavelet = self.config["wavelet"]
         level = self.config.get("level", None)
         mode = self.config["mode"]
+        print("Computing wavelet coefficients...")
         coeffs = pywt.wavedecn(X, wavelet=wavelet, level=level, mode=mode)
 
+        print("Selecting coefficients...")
         # Flatten all coefficients into a single array to compute a global threshold
         all_coeffs = []
         for c in coeffs:
@@ -40,7 +44,9 @@ class WaveletCompressor:
 
         # Zero out all coefficients below the threshold
         def threshold_array(arr):
-            return np.where(np.abs(arr) > threshold, arr, 0)
+            arr = np.where(np.abs(arr) > threshold, arr, 0)
+            arr = arr.astype(np.float16)
+            return arr
 
         coeffs_thresh = []
         for c in coeffs:
@@ -48,6 +54,9 @@ class WaveletCompressor:
                 coeffs_thresh.append({k: threshold_array(v) for k, v in c.items()})
             else:
                 coeffs_thresh.append(threshold_array(c))
+
+        t_compress = time.perf_counter() - t0
+        print(f"Compression took {t_compress:.2f} seconds")
 
         X_hat = pywt.waverecn(coeffs_thresh, wavelet=wavelet, mode=mode)
 
@@ -61,6 +70,6 @@ class WaveletCompressor:
         mse = np.mean((X - X_hat) ** 2)
         max_val = np.max(np.abs(X))
         psnr = 10 * np.log10(max_val**2 / mse) if mse > 0 else float("inf")
-        metrics = {"mse": float(mse), "psnr": float(psnr)}
+        metrics = {"mse": float(mse), "psnr": float(psnr), "time": t_compress}
 
         return {}, metrics

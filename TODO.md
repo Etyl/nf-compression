@@ -1,3 +1,3 @@
 benchmark low rank linear layers (constant # params)
-optimize lmc / multinomial sampling
-transformer init
+better sampling methods
+transformer init / foundation model for all modalities

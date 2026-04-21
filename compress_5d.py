@@ -13,7 +13,7 @@ from nf import NFCompressor
 from wavelet import WaveletCompressor
 
 
-MU = 0
+MU = 30
 N = 0
 
 def get_files(file_config: dict, mu: int, n: int) -> list[pathlib.Path]:

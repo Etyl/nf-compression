@@ -180,7 +180,11 @@ class NFCompressor:
         total_steps = n_epochs * steps_per_epoch
 
         self.model = self.model.to(X.device)
-        optim = torch.optim.Adam(self.model.parameters(), lr=float(self.config["optim"]["lr"]))
+        optim = torch.optim.Adam(
+            self.model.parameters(),
+            lr=float(self.config["optim"]["lr"]),
+            eps=float(self.config["optim"]["eps"])
+        )
         lr_scheduler = None
         lr_scheduler_method = self.config["optim"]["scheduler"]["method"]
         lr_warmup_steps = self.config["optim"]["scheduler"]["warmup_epochs"] * steps_per_epoch

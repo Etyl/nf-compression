@@ -1,3 +1,3 @@
 wavelet: db2
-compression_ratio: 1000
+compression_ratio: 5000
 mode: periodic
