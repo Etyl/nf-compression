@@ -8,6 +8,7 @@ predict_dims: []
 
 optim:
   lr: 0.01
+  eps: 1e-10
   scheduler:
     # The learning rate scheduler to use during training.
     # "none", "linear"

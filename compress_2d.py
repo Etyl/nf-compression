@@ -69,10 +69,10 @@ def main(output: str | None, device: str):
     os.makedirs(output, exist_ok=True)
     config_files = yaml.safe_load(open(config_files))
 
-    file_path = pathlib.Path(config_files["2d_dir"]) / "blob_i" / "data_TOKAM_run_00.h5"
+    file_path = pathlib.Path(config_files["2d_dir"]) / "data_TOKAM_run_00.h5"
 
     X = load_tensor(file_path)
-    X = X[500]
+    X = X[1500]
     X = X.to(device, torch.float32)
     min_val = X.min().item()
     X = X - min_val
