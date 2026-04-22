@@ -1,19 +1,20 @@
-epochs: 200
-batch_size: 256000
+epochs: 2000
+batch_size: 512000
 dtype: float16
 gradient_scaling: true
 profile: false
-logging: false
+logging: true
 predict_dims: [2]
 
 optim:
-  lr: 0.01
+  lr: 0.005
+  eps: 1e-10
   scheduler:
     # The learning rate scheduler to use during training.
     # "none", "linear"
     method: linear
     # The number of epochs to use for the learning rate warmup phase.
-    warmup_epochs: 100
+    warmup_epochs: 50
     start_factor: 1.0
     end_factor: 0.0
 
@@ -65,6 +66,6 @@ model:
   activation: finer
   # The gating mechanism to use in the model.
   # "none", "linear", "sigmoid", or "hardsigmoid".
-  gate: linear
+  gate: none
   hidden_dim: 128
-  n_layers: 5
+  n_layers: 4

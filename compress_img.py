@@ -13,12 +13,6 @@ import numpy as np
 
 from nf import NFCompressor
 
-TIMESTEP = 500
-
-def load_tensor(path: pathlib.Path) -> Tensor:
-    with h5py.File(path, "r") as f:
-        return torch.from_numpy(f["density"][:]).to(torch.float32)
-
 
 def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Path):
     with open(output_dir / "eval_metrics.json", "w") as f:
@@ -71,7 +65,7 @@ def main(output: str | None, device: str):
     os.makedirs(output, exist_ok=True)
     config_files = yaml.safe_load(open(config_files))
 
-    file_path = pathlib.Path(__file__).parent / "data" / "image.png"
+    file_path = pathlib.Path(__file__).parent / "data" / "example.png"
 
     image = Image.open(file_path)
     X = np.array(image)[:,:,:3]
