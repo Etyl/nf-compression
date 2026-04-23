@@ -14,7 +14,7 @@ optim:
     # "none", "linear"
     method: linear
     # The number of epochs to use for the learning rate warmup phase.
-    warmup_epochs: 500
+    warmup_epochs: 100
     start_factor: 1.0
     end_factor: 0.0
 
@@ -53,8 +53,8 @@ preconditioning:
 
 positional_encoding:
   # Positional encoding strategy
-  # "none", "fourrier", "fourrier-gauss"
-  type: "none"
+  # "none", "fourrier", "fourrier-gauss", "hashgrid"
+  type: "hashgrid"
   # The number of frequencies to use for the positional encoding
   size: 128
   # The standard deviation of the Gaussian used for the fourrier-gauss encoding
@@ -63,9 +63,9 @@ positional_encoding:
 model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", or "gelu".
-  activation: finer
+  activation: relu
   # The gating mechanism to use in the model.
   # "none", "linear", "sigmoid", or "hardsigmoid".
-  gate: linear
-  hidden_dim: 128
-  n_layers: 5
+  gate: none
+  hidden_dim: 64
+  n_layers: 3

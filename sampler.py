@@ -153,7 +153,7 @@ class UniformSampler:
         flat_idx = (self.idx * self._multipliers).sum(dim=1)
         target = self.X_target[flat_idx]
 
-        dist = (X_pred.float() - target.float())**2
+        dist = (X_pred - target)**2
         loss = dist.mean()
         return loss
 
@@ -174,7 +174,7 @@ class GDSampler:
         return self.coords
 
     def compute_loss(self, X_pred: Tensor) -> Tensor:
-        dist = (X_pred.float() - self.X_target)**2
+        dist = (X_pred - self.X_target)**2
         loss = dist.mean()
         return loss
 

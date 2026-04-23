@@ -1,26 +1,27 @@
-epochs: 20
+epochs: 150
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
 profile: false
 logging: false
-predict_dims: []
+predict_dims: [0]
 
 optim:
-  lr: 0.01
+  lr: 0.003
+  eps: 1e-10
   scheduler:
     # The learning rate scheduler to use during training.
     # "none", "linear"
-    method: none
+    method: linear
     # The number of epochs to use for the learning rate warmup phase.
-    warmup_epochs: 100
+    warmup_epochs: 30
     start_factor: 1.0
     end_factor: 0.0
 
 clipping:
   # The method to use for gradient clipping.
   # "none", "value", "quantile"
-  method: quantile
+  method: none
   # The maximum norm to use for gradient clipping when using the "value" method.
   value: 1.0
   # The quantile to use for gradient clipping when using the "quantile" method.
@@ -38,10 +39,11 @@ sampling:
   # The alpha parameter for the soft-mining sampling strategy
   # alpha = 0 corresponds to hards mining
   # alpha = 1 corresponds to importance sampling
-  alpha: 0.0
+  alpha: 0.5
   # The epsilon-greedy exploration parameter for the sampling strategy.
   # With probability eps, a random sample is drawn instead of using the sampling strategy.
   eps: 0.5
+
 
 preconditioning:
   # Whether to use stochastic preconditioning for the optimization.
@@ -57,8 +59,8 @@ preconditioning:
 
 positional_encoding:
   # Positional encoding strategy
-  # "none", "fourrier", "fourrier-gauss"
-  type: "none"
+  # "none", "fourrier", "fourrier-gauss", "hashgrid"
+  type: none
   # The number of frequencies to use for the positional encoding
   size: 128
   # The standard deviation of the Gaussian used for the fourrier-gauss encoding
@@ -68,5 +70,6 @@ model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
   activation: finer
+  gate: linear
   hidden_dim: 128
-  n_layers: 3
+  n_layers: 4

@@ -12,6 +12,28 @@ class WaveletCompressor:
     def __init__(self, config: dict):
         self.config: dict = config
 
+    def _threshold_coeffs(self, coeffs: list) -> list:
+        coeff_array, coeff_slices, coeff_shapes = pywt.ravel_coeffs(coeffs)
+        del coeffs
+
+        keep_fraction = float(np.clip(1.0 / self.config["compression_ratio"], 0.0, 1.0))
+        if keep_fraction <= 0.0:
+            coeff_array.fill(0)
+        elif keep_fraction < 1.0:
+            abs_coeff_array = np.abs(coeff_array)
+            keep_count = max(1, int(np.ceil(keep_fraction * coeff_array.size)))
+            kth = coeff_array.size - keep_count
+            threshold = np.partition(abs_coeff_array.copy(), kth)[kth]
+            coeff_array[abs_coeff_array <= threshold] = 0
+
+        coeff_array = coeff_array.astype(np.float16, copy=False)
+        return pywt.unravel_coeffs(
+            coeff_array,
+            coeff_slices,
+            coeff_shapes,
+            output_format="wavedecn",
+        )
+
     def compress(self, X_tensor: torch.Tensor, output_dir: pathlib.Path) -> tuple[dict, dict]:
         # Move to CPU + numpy
         X = X_tensor.detach().cpu().numpy()
@@ -25,35 +47,10 @@ class WaveletCompressor:
         coeffs = pywt.wavedecn(X, wavelet=wavelet, level=level, mode=mode)
 
         print("Selecting coefficients...")
-        # Flatten all coefficients into a single array to compute a global threshold
-        all_coeffs = []
-        for c in coeffs:
-            if isinstance(c, dict):
-                for v in c.values():
-                    all_coeffs.append(v.ravel())
-            else:
-                all_coeffs.append(c.ravel())
-        all_coeffs_flat = np.concatenate(all_coeffs)
-
-        # Determine threshold so that only (1 / compression_ratio) of coefficients survive
-        keep_fraction = 1.0 / self.config["compression_ratio"]
-        keep_fraction = np.clip(keep_fraction, 0.0, 1.0)
-
-        # Use the (1 - keep_fraction) quantile as the threshold
-        threshold = np.quantile(np.abs(all_coeffs_flat), 1.0 - keep_fraction)
-
-        # Zero out all coefficients below the threshold
-        def threshold_array(arr):
-            arr = np.where(np.abs(arr) > threshold, arr, 0)
-            arr = arr.astype(np.float16)
-            return arr
-
-        coeffs_thresh = []
-        for c in coeffs:
-            if isinstance(c, dict):
-                coeffs_thresh.append({k: threshold_array(v) for k, v in c.items()})
-            else:
-                coeffs_thresh.append(threshold_array(c))
+        t_select = time.perf_counter()
+        coeffs_thresh = self._threshold_coeffs(coeffs)
+        t_select = time.perf_counter() - t_select
+        print(f"Coefficient selection took {t_select:.2f} seconds")
 
         t_compress = time.perf_counter() - t0
         print(f"Compression took {t_compress:.2f} seconds")
@@ -70,6 +67,6 @@ class WaveletCompressor:
         mse = np.mean((X - X_hat) ** 2)
         max_val = np.max(np.abs(X))
         psnr = 10 * np.log10(max_val**2 / mse) if mse > 0 else float("inf")
-        metrics = {"mse": float(mse), "psnr": float(psnr), "time": t_compress}
+        metrics = {"mse": float(mse), "psnr": float(psnr), "time": t_compress, "selection_time": t_select}
 
         return {}, metrics

@@ -5,6 +5,31 @@ import numpy as np
 import math
 
 
+class GateLayer(nn.Module):
+    def __init__(self, in_features, out_features, gate_type):
+        super().__init__()
+        if gate_type == "sigmoid":
+            gate_activation = nn.Sigmoid()
+        elif gate_type == "hardsigmoid":
+            gate_activation = nn.Hardsigmoid()
+        elif gate_type == "linear":
+            gate_activation = None
+        else:
+            raise ValueError(f"Unsupported gate type: {gate_type}")
+
+        layers = [
+            nn.Linear(in_features, out_features)
+        ]
+
+        if gate_activation is not None:
+            layers.append(gate_activation)
+
+        self.gate = nn.Sequential(*layers)
+
+    def forward(self, X):
+        return self.gate(X)
+
+
 class ReLULayer(nn.Module):
     def __init__(self, in_features, out_features, bias=True, **kwargs):
         super().__init__()
@@ -137,7 +162,8 @@ class FinerLayer(nn.Module):
         # init weights
         init_weights_cond(init_method, self.linear, omega, init_gain, is_first)
         # init bias
-        init_bias_cond(self.linear, fbs, is_first)
+        if bias:
+            init_bias_cond(self.linear, fbs, is_first)
 
     def forward(self, x):
         wx_b = self.linear(x)

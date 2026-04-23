@@ -59,8 +59,8 @@ preconditioning:
 
 positional_encoding:
   # Positional encoding strategy
-  # "none", "fourrier", "fourrier-gauss"
-  type: "none"
+  # "none", "fourrier", "fourrier-gauss", "hashgrid"
+  type: none
   # The number of frequencies to use for the positional encoding
   size: 128
   # The standard deviation of the Gaussian used for the fourrier-gauss encoding
@@ -70,6 +70,6 @@ model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
   activation: finer
-  gate: linear
+  gate: none
   hidden_dim: 128
   n_layers: 4

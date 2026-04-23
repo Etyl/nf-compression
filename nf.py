@@ -12,7 +12,7 @@ from torch.profiler import profiler
 from math import prod, log10
 import numpy as np
 
-from layers import LAYERS
+from layers import LAYERS, GateLayer
 from pos_encodings import ENCODINGS
 from sampler import SAMPLERS
 from utils import get_coords, get_input_shape, get_target
@@ -45,10 +45,10 @@ class NeuralField(nn.Module):
         layers = []
 
         encoding = self.config["positional_encoding"]["type"]
+        self.encoder = None
         if encoding in ENCODINGS:
-            encoding_layer = ENCODINGS[encoding](input_dim, self.config)
-            layers.append(encoding_layer)
-            output_dim = encoding_layer.get_output_dim()
+            self.encoder = ENCODINGS[encoding](input_dim, self.config)
+            input_dim = self.encoder.get_output_dim()
 
         gate_type = self.config["model"]["gate"]
 
@@ -62,26 +62,12 @@ class NeuralField(nn.Module):
             self.gates = None
         else:
             gates = []
-            if gate_type == "sigmoid":
-                gate_activation = nn.Sigmoid()
-            elif gate_type == "hardsigmoid":
-                gate_activation = nn.Hardsigmoid()
-            elif gate_type == "linear":
-                gate_activation = None
-            else:
-                raise ValueError(f"Unsupported gate type: {gate_type}")
             gates.append(
-                nn.Sequential(
-                    nn.Linear(input_dim, hidden_dim),
-                    gate_activation
-                ) if gate_activation is not None else nn.Linear(input_dim, hidden_dim)
+                GateLayer(input_dim, hidden_dim, gate_type)
             )
             for _ in range(n_layers - 2):
                 gates.append(
-                    nn.Sequential(
-                        nn.Linear(hidden_dim, hidden_dim),
-                        gate_activation
-                    ) if gate_activation is not None else nn.Linear(hidden_dim, hidden_dim)
+                    GateLayer(hidden_dim, hidden_dim, gate_type)
                 )
             self.gates = nn.ModuleList(gates)
 
@@ -89,6 +75,9 @@ class NeuralField(nn.Module):
 
     def forward(self, x: Tensor, return_features: bool = False) -> Tensor:
         features = []
+        if self.encoder is not None:
+            x = self.encoder(x)
+
         for k in range(len(self.layers)):
             if self.gates is None:
                 x = self.layers[k](x)
@@ -102,7 +91,6 @@ class NeuralField(nn.Module):
             return self.final_layer(x), features
         else:
             return self.final_layer(x)
-
 
 
 class NFCompressor:
