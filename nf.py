@@ -110,10 +110,7 @@ class NFCompressor:
         total_loss = 0.0
         max_val = 0.0
 
-        device_type = X_target.device.type
-        use_amp = device_type in ['cuda', 'xpu']
-
-        with torch.no_grad(), torch.autocast(device_type=device_type, enabled=use_amp):
+        with torch.no_grad():
             for k in range(0, X_target.size(0), batch_size):
                 coords_batch = self.coords[k:k+batch_size].to(X.device)
                 target = X_target[k:k+batch_size]
@@ -142,14 +139,23 @@ class NFCompressor:
             pred_dim = prod([input_shape[k] for k in self.config["predict_dims"]])
             output_shape = output_shape + [pred_dim]
         X_hat = torch.zeros(output_shape).to(device)
-        use_amp = device.type in ['cuda', 'xpu']
 
-        with torch.no_grad(), torch.autocast(device_type=device.type, enabled=use_amp):
+        with torch.no_grad():
             for k in range(0, self.coords.shape[0], batch_size):
                 coords_batch = self.coords[k:k+batch_size].to(device)
                 X_hat[k:k+batch_size] = self.model(coords_batch).squeeze()
 
-        return X_hat.reshape(input_shape)
+        predict_dims = self.config["predict_dims"]
+        if len(predict_dims) == 0:
+            return X_hat.reshape(input_shape)
+
+        input_dims = [k for k in range(len(input_shape)) if k not in predict_dims]
+        permuted_dims = input_dims + predict_dims
+        permuted_shape = [input_shape[k] for k in permuted_dims]
+        inverse_permutation = [permuted_dims.index(k) for k in range(len(input_shape))]
+
+        X_hat = X_hat.reshape(permuted_shape)
+        return X_hat.permute(*inverse_permutation).contiguous()
 
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
         profile = self.config.get("profile", False)
