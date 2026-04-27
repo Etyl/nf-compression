@@ -12,11 +12,11 @@ from torch.profiler import profiler
 from math import prod, log10
 import numpy as np
 
-from layers import LAYERS, GateLayer
-from pos_encodings import ENCODINGS
-from sampler import SAMPLERS
-from utils import get_coords, get_input_shape, get_target
-from clipper import QuantileClipper
+from modules.layers import LAYERS, GateLayer
+from modules.pos_encodings import ENCODINGS
+from modules.sampler import SAMPLERS
+from modules.utils import get_coords, get_input_shape, get_target
+from modules.clipper import QuantileClipper
 
 
 def get_dtype(dtype_str: str) -> torch.dtype:

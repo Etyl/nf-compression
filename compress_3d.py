@@ -1,17 +1,15 @@
 import torch
 from torch import Tensor
 import yaml
-import matplotlib.pyplot as plt
 import argparse
 import pathlib
 import h5py
 from datetime import datetime
 import os
-import json
 
 from nf import NFCompressor
 from wavelet import WaveletCompressor
-
+from modules.utils import save_metrics
 
 def get_files(file_config: dict) -> list[pathlib.Path]:
     dir_path = pathlib.Path(file_config["3d_dir"])
@@ -22,46 +20,6 @@ def get_files(file_config: dict) -> list[pathlib.Path]:
 def load_tensor(path: pathlib.Path) -> Tensor:
     with h5py.File(path, "r") as f:
         return torch.from_numpy(f["Phi_3D"][:]).to(torch.float32)
-
-
-def save_metrics(train_metrics: dict, eval_metrics: dict, output_dir: pathlib.Path):
-    with open(output_dir / "eval_metrics.json", "w") as f:
-        json.dump(eval_metrics, f, indent=4)
-    with open(output_dir / "train_metrics.json", "w") as f:
-        json.dump(train_metrics, f, indent=4)
-
-    if "loss" in train_metrics:
-        plt.figure()
-        plt.plot(train_metrics["time"], train_metrics["loss"])
-        plt.xlabel("Time (s)")
-        plt.ylabel("Loss")
-        plt.title("Training Loss over time")
-        plt.yscale("log")
-        plt.tight_layout()
-        plt.savefig(output_dir / "training_loss.svg")
-        plt.close()
-
-    if "grad_norm" in train_metrics:
-        plt.figure()
-        plt.plot(train_metrics["grad_norm"])
-        plt.xlabel("Step")
-        plt.ylabel("Gradient Norm")
-        plt.yscale("log")
-        plt.tight_layout()
-        plt.savefig(output_dir / "training_grad_norm.svg")
-        plt.close()
-
-    if isinstance(eval_metrics["mse"], list) and len(eval_metrics["mse"]) > 1:
-        plt.figure()
-        plt.figure()
-        plt.plot(eval_metrics["mse"])
-        plt.xlabel("Epoch")
-        plt.ylabel("MSE")
-        plt.title("Training MSE over epochs")
-        plt.yscale("log")
-        plt.tight_layout()
-        plt.savefig(output_dir / "training_mse.png")
-        plt.close()
 
 
 def main(output: str | None, device: str):
