@@ -1,4 +1,4 @@
-epochs: 1000
+epochs: 30
 batch_size: -1
 dtype: float16
 gradient_scaling: true
@@ -63,9 +63,9 @@ positional_encoding:
 model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", or "gelu".
-  activation: relu
+  activation: finer
   # The gating mechanism to use in the model.
   # "none", "linear", "sigmoid", or "hardsigmoid".
-  gate: none
-  hidden_dim: 64
-  n_layers: 3
+  gate: linear
+  hidden_dim: 128
+  n_layers: 4

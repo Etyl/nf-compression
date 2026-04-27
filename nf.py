@@ -12,11 +12,11 @@ from torch.profiler import profiler
 from math import prod, log10
 import numpy as np
 
-from layers import LAYERS, GateLayer
-from pos_encodings import ENCODINGS
-from sampler import SAMPLERS
-from utils import get_coords, get_input_shape, get_target
-from clipper import QuantileClipper
+from modules.layers import LAYERS, GateLayer
+from modules.pos_encodings import ENCODINGS
+from modules.sampler import SAMPLERS
+from modules.utils import get_coords, get_input_shape, get_target
+from modules.clipper import QuantileClipper
 
 
 def get_dtype(dtype_str: str) -> torch.dtype:
@@ -95,35 +95,13 @@ class NeuralField(nn.Module):
 
 class NFCompressor:
     def __init__(self, config: dict, input_shape: tuple[int]):
-        self.config: dict = config
+        self.config: dict = config.copy()
         self.model: NeuralField = NeuralField(config, input_shape)
 
     def _eval(self, X: Tensor, batch_size: int) -> dict:
-        if not hasattr(self, "coords"):
-            predict_dims = self.config["predict_dims"]
-            self.coords = get_coords(X.shape, predict_dims)
-
-        X_target = get_target(X, self.config["predict_dims"])
-
-        self.model.eval()
-        criterion = torch.nn.MSELoss()
-        total_loss = 0.0
-        max_val = 0.0
-
-        device_type = X_target.device.type
-        use_amp = device_type in ['cuda', 'xpu']
-
-        with torch.no_grad(), torch.autocast(device_type=device_type, enabled=use_amp):
-            for k in range(0, X_target.size(0), batch_size):
-                coords_batch = self.coords[k:k+batch_size].to(X.device)
-                target = X_target[k:k+batch_size]
-                output = self.model(coords_batch)
-                loss = criterion(output, target)
-                total_loss += loss.item() * coords_batch.size(0)
-                max_val = max(max_val, target.abs().max().item())
-
-        mse = total_loss / X_target.size(0)
-        psnr = 10 * log10(max_val**2 / mse) if mse > 0 else float("inf")
+        X_rec = self.reconstruct(X.shape, batch_size).to(X)
+        mse = ((X_rec - X)**2).mean().item()
+        psnr = 10 * log10(X.abs().max()**2 / mse) if mse > 0 else float("inf")
         return {"mse": mse, "psnr": psnr}
 
     def reconstruct(self, input_shape: tuple[int], batch_size: int = None) -> Tensor:
@@ -142,16 +120,35 @@ class NFCompressor:
             pred_dim = prod([input_shape[k] for k in self.config["predict_dims"]])
             output_shape = output_shape + [pred_dim]
         X_hat = torch.zeros(output_shape).to(device)
-        use_amp = device.type in ['cuda', 'xpu']
 
-        with torch.no_grad(), torch.autocast(device_type=device.type, enabled=use_amp):
+        with torch.no_grad():
             for k in range(0, self.coords.shape[0], batch_size):
                 coords_batch = self.coords[k:k+batch_size].to(device)
                 X_hat[k:k+batch_size] = self.model(coords_batch).squeeze()
 
-        return X_hat.reshape(input_shape)
+        X_hat = X_hat * self.config["scale"] + self.config["min_val"]
+
+        predict_dims = self.config["predict_dims"]
+        if len(predict_dims) == 0:
+            return X_hat.reshape(input_shape)
+
+        input_dims = [k for k in range(len(input_shape)) if k not in predict_dims]
+        permuted_dims = input_dims + predict_dims
+        permuted_shape = [input_shape[k] for k in permuted_dims]
+        inverse_permutation = [permuted_dims.index(k) for k in range(len(input_shape))]
+
+        X_hat = X_hat.reshape(permuted_shape)
+        X_hat = X_hat.permute(*inverse_permutation).contiguous()
+        return X_hat
 
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> torch.nn.Module:
+        min_val = X.min().item()
+        X_norm = X - min_val
+        scale = X.abs().max().item()
+        X_norm = X_norm / scale
+        self.config["scale"] = scale
+        self.config["min_val"] = min_val
+
         profile = self.config.get("profile", False)
         logging = self.config.get("logging", False)
         dtype = get_dtype(self.config["dtype"])
@@ -213,7 +210,7 @@ class NFCompressor:
             raise ValueError(f"Unsupported sampling method: {sampling_method}")
         if batch_size >= input_size:
             sampling_method = "gd"
-        sampler = SAMPLERS[sampling_method](X, self.config)
+        sampler = SAMPLERS[sampling_method](X_norm, self.config)
 
         # Preconditioning
         use_preconditioning = self.config["preconditioning"]["use"]
@@ -301,12 +298,6 @@ class NFCompressor:
         np.savez_compressed(output_dir / "weights.npz", *params)
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
         self.model = self.model.to(X.device)
-
-        if not self.config.get("logging", False):
-            # TODO refactor this
-            eval_metrics = self._eval(X, batch_size)
-            for key, metric in eval_metrics.items():
-                eval_metrics[key] = [metric]
 
         for key, metric in metrics.items():
             metrics[key] = [m.item() if isinstance(m, torch.Tensor) else m for m in metric]

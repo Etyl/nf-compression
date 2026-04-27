@@ -55,8 +55,7 @@ class WaveletCompressor:
         t_compress = time.perf_counter() - t0
         print(f"Compression took {t_compress:.2f} seconds")
 
-        X_hat = pywt.waverecn(coeffs_thresh, wavelet=wavelet, mode=mode)
-
+        self.X_hat = pywt.waverecn(coeffs_thresh, wavelet=wavelet, mode=mode)
 
         # Save compressed coefficients
         os.makedirs(output_dir, exist_ok=True)
@@ -64,9 +63,16 @@ class WaveletCompressor:
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
         # Metrics
-        mse = np.mean((X - X_hat) ** 2)
+        mse = np.mean((X - self.X_hat) ** 2)
         max_val = np.max(np.abs(X))
         psnr = 10 * np.log10(max_val**2 / mse) if mse > 0 else float("inf")
         metrics = {"mse": float(mse), "psnr": float(psnr), "time": t_compress, "selection_time": t_select}
 
         return {}, metrics
+
+    def reconstruct(self, shape: tuple[int, ...]) -> torch.Tensor:
+        if not hasattr(self, "X_hat"):
+            raise ValueError("No compressed data found. Please run compress() first.")
+
+        X_rec = self.X_hat.astype(np.float32)
+        return torch.from_numpy(X_rec)
