@@ -1,0 +1,3 @@
+[submodule "external/tokam2d"]
+	path = external/tokam2d
+	url = https://github.com/gyselax/tokam2d.git
