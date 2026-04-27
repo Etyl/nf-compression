@@ -1,4 +1,4 @@
-epochs: 30
+epochs: 3000
 batch_size: -1
 dtype: float16
 gradient_scaling: true
