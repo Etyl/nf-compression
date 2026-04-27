@@ -1,3 +1,5 @@
+import sys
+
 import torch
 from torch import Tensor
 import yaml
@@ -8,6 +10,8 @@ import h5py
 from datetime import datetime
 import os
 import json
+import shutil
+import subprocess
 
 from nf import NFCompressor
 
@@ -19,28 +23,46 @@ def eval_tokam(
     density_rec: Tensor,
     potential_rec: Tensor,
 ):
-    temp_dir = output_dir.parent / output_dir.stem + "_temp"
-    os.makedirs(temp_dir, exist_ok=True)
-    os.copy(
-        simulation_dir_init / "simulated_fields.h5", temp_dir / "simulated_fields.h5"
+    temp_dir = output_dir.parent / (str(output_dir.stem) + "_temp")
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(
+        simulation_dir_init / "simulation_fields.h5",
+        temp_dir / "simulation_fields.h5"
     )
 
-    with h5py.File(temp_dir / "simulated_fields.h5", "r") as f:
+    with h5py.File(temp_dir / "simulation_fields.h5", "a") as f:
+        del f["density"]
+        del f["potential"]
         f.create_dataset("density", data=density_rec.cpu().numpy()[None, :, :])
         f.create_dataset("potential", data=potential_rec.cpu().numpy()[None, :, :])
-        f.create_dataset("time", data=f["time"][len(f["time"]) - 1 : len(f["time"])])
+
+        last_time = f["time"][-1]
+        del f["time"]
+        f.create_dataset("time", data=[last_time])
+
+    #
+    input_config = yaml.safe_load(open(pathlib.Path(__file__).parent / "configs" / "input_SOL_interchange_driftwave.yaml"))
+    input_config["initial_condition"]["load_init_fields"] = True
+    input_config["initial_condition"]["load_init_path"] = str(temp_dir)
+    yaml.safe_dump(input_config, open(temp_dir / "input.yaml", "w"))
 
     # Run the evaluation script
-    os.system(
-        f"python ./external/tokam2d/main.py --input {temp_dir} --output {output_dir}"
+    subprocess.run(
+        [
+            sys.executable,
+            "./external/tokam2d/main.py",
+            "--input", str(temp_dir / "input.yaml"),
+            "--output", str(output_dir),
+        ],
+        check=True,
     )
-    os.system(f"rm -rf {temp_dir}")
+    shutil.rmtree(temp_dir)
 
-    with h5py.File(output_dir / "simulated_fields.h5", "r") as f:
+    with h5py.File(output_dir / "simulation_fields.h5", "r") as f:
         density_eval = torch.from_numpy(f["density"][-1]).to(torch.float32)
         potential_eval = torch.from_numpy(f["potential"][-1]).to(torch.float32)
 
-    with h5py.File(simulation_dir_final / "simulated_fields.h5", "r") as f:
+    with h5py.File(simulation_dir_final / "simulation_fields.h5", "r") as f:
         density_final = torch.from_numpy(f["density"][-1]).to(torch.float32)
         potential_final = torch.from_numpy(f["potential"][-1]).to(torch.float32)
 
@@ -110,8 +132,8 @@ def main(output: str | None, device: str):
         "density_mse": ((density_rec - X_density)**2).mean().item(),
         "potential_mse": ((potential_rec - X_potential)**2).mean().item(),
     }
-    metrics["density_psnr"] = 10 * torch.log10(X_density.abs().max()**2 / metrics["density_mse"])
-    metrics["potential_psnr"] = 10 * torch.log10(X_potential.abs().max()**2 / metrics["potential_mse"])
+    metrics["density_psnr"] = 10 * torch.log10(X_density.abs().max()**2 / metrics["density_mse"]).item()
+    metrics["potential_psnr"] = 10 * torch.log10(X_potential.abs().max()**2 / metrics["potential_mse"]).item()
     json.dump(metrics, open(output / "compression_metrics.json", "w"), indent=4)
 
     eval_tokam(simulation_init, simulation_final, output / "evaluation", density_rec, potential_rec)

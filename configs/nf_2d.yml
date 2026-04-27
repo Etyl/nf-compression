@@ -54,7 +54,7 @@ preconditioning:
 positional_encoding:
   # Positional encoding strategy
   # "none", "fourrier", "fourrier-gauss", "hashgrid"
-  type: "hashgrid"
+  type: "none"
   # The number of frequencies to use for the positional encoding
   size: 128
   # The standard deviation of the Gaussian used for the fourrier-gauss encoding

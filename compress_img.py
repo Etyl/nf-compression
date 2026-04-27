@@ -23,7 +23,7 @@ def main(output: str | None, device: str):
     os.makedirs(output, exist_ok=True)
     config_files = yaml.safe_load(open(config_files))
 
-    file_path = pathlib.Path(__file__).parent / "data" / "example.png"
+    file_path = pathlib.Path(__file__).parent / "data" / "image.png"
 
     image = Image.open(file_path)
     X = np.array(image)[:,:,:3]

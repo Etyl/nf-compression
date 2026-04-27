@@ -1,5 +1,5 @@
-epochs: 2000
-batch_size: 512000
+epochs: 1
+batch_size: 256000
 dtype: float16
 gradient_scaling: true
 profile: false

@@ -108,6 +108,7 @@ class NFCompressor:
         if not hasattr(self, "coords"):
             predict_dims = self.config["predict_dims"]
             self.coords = get_coords(input_shape, predict_dims)
+        self.model = self.model.to(torch.float32)
 
         if batch_size is None:
             batch_size = self.config["batch_size"]
