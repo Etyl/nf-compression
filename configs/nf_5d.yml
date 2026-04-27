@@ -1,9 +1,9 @@
-epochs: 150
+epochs: 1000
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
 profile: false
-logging: false
+logging: true
 predict_dims: [0]
 
 optim:
@@ -12,9 +12,9 @@ optim:
   scheduler:
     # The learning rate scheduler to use during training.
     # "none", "linear"
-    method: linear
+    method: none
     # The number of epochs to use for the learning rate warmup phase.
-    warmup_epochs: 30
+    warmup_epochs: 100
     start_factor: 1.0
     end_factor: 0.0
 
@@ -70,6 +70,6 @@ model:
   # The activation function to use in the model.
   # "relu", "silu", "sine", "finer", "gauss", "fgauss" or "gelu".
   activation: finer
-  gate: none
+  gate: linear
   hidden_dim: 128
   n_layers: 4
