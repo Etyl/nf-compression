@@ -2,7 +2,7 @@ import torch
 from torch import Tensor
 from math import prod, sqrt
 
-from utils import get_coords, get_input_shape, get_target
+from modules.utils import get_coords, get_input_shape, get_target
 
 
 class MultinomialSampler:

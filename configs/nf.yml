@@ -1,10 +1,10 @@
-epochs: 150
+epochs: 10
 batch_size: 256000
 dtype: float16
 gradient_scaling: true
 profile: false
 logging: false
-predict_dims: [0]
+predict_dims: []
 
 optim:
   lr: 0.003
