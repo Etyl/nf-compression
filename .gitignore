@@ -217,3 +217,4 @@ config_files.yml
 *.svg
 *.png
 checkpoints/
+*.mp4

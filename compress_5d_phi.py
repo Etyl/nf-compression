@@ -99,26 +99,26 @@ def main(output: str | None, device: str):
     config["scale"] = scale
     compressor_nf = NFCompressor(config, X.shape)
 
-    config = yaml.safe_load(open(config_dir / "wavelet.yml"))
-    config["scale"] = scale
-    compressor_wavelet = WaveletCompressor(config)
+    # config = yaml.safe_load(open(config_dir / "wavelet.yml"))
+    # config["scale"] = scale
+    # compressor_wavelet = WaveletCompressor(config)
 
     curr_output = output / f"phi{PHI:03d}"
     os.makedirs(curr_output, exist_ok=True)
 
-    wavelet_metrics_train, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
-    X_rec = compressor_wavelet.reconstruct(X.shape).to(X)
-    moment_metrics = eval_moments(X, X_rec, curr_output / "wavelet")
-    wavelet_metrics = {**wavelet_metrics_eval, **moment_metrics}
-    save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
-    print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
+    # wavelet_metrics_train, wavelet_metrics_eval = compressor_wavelet.compress(X, curr_output / "wavelet")
+    # X_rec = compressor_wavelet.reconstruct(X.shape).to(X)
+    # moment_metrics = eval_moments(X, X_rec, curr_output / "wavelet")
+    # wavelet_metrics = {**wavelet_metrics_eval, **moment_metrics}
+    # save_metrics(wavelet_metrics, wavelet_metrics_eval, curr_output / "wavelet")
+    # print(f"Wavelet compression: {wavelet_metrics_eval['mse']:.6f} MSE, {wavelet_metrics_eval['psnr']:.2f} PSNR")
 
-    # nf_metrics_train, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
-    # X_rec = compressor_nf.reconstruct(X.shape).to(X)
-    # moment_metrics = eval_moments(X, X_rec, curr_output / "nf")
-    # nf_metrics = {**nf_metrics_eval, **moment_metrics}
-    # save_metrics(nf_metrics_train, nf_metrics, curr_output / "nf")
-    # print(f"NF compression: {nf_metrics_eval['mse'][-1]:.6f} MSE, {nf_metrics_eval['psnr'][-1]:.2f} PSNR")
+    nf_metrics_train, nf_metrics_eval = compressor_nf.compress(X, curr_output / "nf")
+    X_rec = compressor_nf.reconstruct(X.shape).to(X)
+    moment_metrics = eval_moments(X, X_rec, curr_output / "nf")
+    nf_metrics = {**nf_metrics_eval, **moment_metrics}
+    save_metrics(nf_metrics_train, nf_metrics, curr_output / "nf")
+    print(f"NF compression: {nf_metrics_eval['mse'][-1]:.6f} MSE, {nf_metrics_eval['psnr'][-1]:.2f} PSNR")
 
 
 if __name__ == "__main__":

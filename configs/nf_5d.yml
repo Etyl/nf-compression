@@ -3,12 +3,12 @@ batch_size: 256000
 dtype: float16
 gradient_scaling: true
 profile: false
-logging: true
+logging: false
 predict_dims: [0]
 
 optim:
   lr: 0.003
-  eps: 1e-10
+  eps: 1e-12
   scheduler:
     # The learning rate scheduler to use during training.
     # "none", "linear"

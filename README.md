@@ -14,7 +14,7 @@ Install the torch version compatible with your CUDA version (at least same major
 pip install torch --index-url https://download.pytorch.org/whl/cu128
 ```
 
-Install tinycudann:
+Install tinycudann (for HashGrid encoding):
 
 ```bash
 pip install --no-build-isolation git+https://github.com/NVlabs/tiny-cuda-nn/#subdirectory=bindings/torch

@@ -1,7 +1,6 @@
 import torch
 from torch import Tensor
 import torch.nn as nn
-import tinycudann as tcnn
 from abc import ABC, abstractmethod
 
 
@@ -45,6 +44,7 @@ class FourrierGaussEncoding(PositionalEncoder):
 class HashGridEncoding(PositionalEncoder):
     def __init__(self, input_dim: int, config: dict):
         super().__init__()
+        import tinycudann as tcnn
         self.input_dim = input_dim
         self.n_levels = 16
         self.n_features = 2

@@ -41,7 +41,7 @@ def eval_tokam(
         del f["time"]
         f.create_dataset("time", data=[last_time])
 
-    #
+    # Load simulation config
     input_config = yaml.safe_load(open(pathlib.Path(__file__).parent / "configs" / "input_SOL_interchange_driftwave.yaml"))
     input_config["initial_condition"]["load_init_fields"] = True
     input_config["initial_condition"]["load_init_path"] = str(temp_dir)
@@ -82,7 +82,7 @@ def eval_tokam(
     axes[1, 1].set_title("Final Potential (Reconstructed)")
     axes[1, 1].axis("off")
     plt.tight_layout()
-    plt.savefig(output_dir / "evaluation_final.png")
+    plt.savefig(output_dir.parent / "evaluation_final.png")
     plt.close()
 
     metrics = {
@@ -103,7 +103,13 @@ def eval_tokam(
         (potential_max ** 2) / metrics["potential_mse"].clamp_min(eps)
     )
     metrics = {k: v.tolist() for k, v in metrics.items()}
-    json.dump(metrics, open(output_dir / "final_metrics.json", "w"), indent=4)
+
+    min_val_density = max(metrics["density_psnr"][-200:])
+    min_val_potential = max(metrics["potential_psnr"][-200:])
+    metrics["aoe_density"] = sum([x for x in metrics["density_psnr"] if x > min_val_density])
+    metrics["aoe_potential"] = sum([x for x in metrics["potential_psnr"] if x > min_val_potential])
+
+    json.dump(metrics, open(output_dir.parent / "final_metrics.json", "w"), indent=4)
 
     plt.figure()
     plt.plot(metrics["density_psnr"], label="Density PSNR")
@@ -111,7 +117,7 @@ def eval_tokam(
     plt.xlabel("Evaluation step")
     plt.ylabel("PSNR (dB)")
     plt.legend()
-    plt.savefig(output_dir / "simulation_metrics.svg")
+    plt.savefig(output_dir.parent / "simulation_metrics.svg")
     plt.close()
 
 
@@ -132,6 +138,10 @@ def compress_tensor(X: Tensor, method: str, config: dict, output_dir: pathlib.Pa
         compressor = WaveletCompressor(config)
         compressor.compress(X, output_dir)
         return compressor.reconstruct(X.shape)
+    elif method == "noise":
+        os.makedirs(output_dir / "noise", exist_ok=True)
+        yaml.safe_dump(config, open(output_dir / "noise" / "config.yml", "w"))
+        return X + config["noise_level"] * torch.randn_like(X)
     else:
         raise ValueError(f"Unknown compression method: {method}")
 
@@ -161,6 +171,10 @@ def main(method: str, output: str | None, device: str):
         config = yaml.safe_load(open(config_dir / "nf_2d.yml"))
     elif method == "wavelet":
         config = yaml.safe_load(open(config_dir / "wavelet.yml"))
+    elif method == "noise":
+        config = {
+            "noise_level": 1e-4
+        }
 
     density_rec = compress_tensor(X_density, method, config, output / f"{method}_density")
     potential_rec = compress_tensor(X_potential, method, config, output / f"{method}_potential")
