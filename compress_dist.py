@@ -12,9 +12,10 @@ from gaussian import GaussianSplattingCompressor
 
 # Toroidal angle index of the phi slice to load
 PHI = 0
-# Spatial indices for the 2D velocity-space slice (None → center of grid)
-X_IDX = None
+# Spatial index for the fixed y dimension (None → center of grid)
 Y_IDX = None
+# Number of successive x slices to compress, centered around the middle of the x grid
+N_X_SLICES = 10
 
 
 def main(output: str | None, device: str):
@@ -35,42 +36,57 @@ def main(output: str | None, device: str):
     X_5d = torch.from_numpy(X_5d).to(torch.float32)
     # X_5d shape: (N_vpar, N_mu, N_x, N_y, ...)
 
-    x_idx = X_5d.shape[2] // 2 if X_IDX is None else X_IDX
     y_idx = X_5d.shape[3] // 2 if Y_IDX is None else Y_IDX
-    X_2d = X_5d[:, :, x_idx, y_idx]   # (N_vpar, N_mu)
-    print(f"Using velocity-space slice at spatial position ({x_idx}, {y_idx}), shape={tuple(X_2d.shape)}")
+    center = X_5d.shape[2] // 2
+    x_start = center - N_X_SLICES // 2
+    x_indices = list(range(x_start, x_start + N_X_SLICES))
+    print(f"Compressing {N_X_SLICES} slices at x_idx={x_indices}, y_idx={y_idx}")
 
     config = yaml.safe_load(open(config_dir / "gaussian_2d.yml"))
     config["device"] = device
+
+    X_2d = X_5d[:, :, x_start, y_idx]   # (N_vpar, N_mu)
     compressor = GaussianSplattingCompressor(config, X_2d.shape)
 
-    curr_output = output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}"
-    os.makedirs(curr_output, exist_ok=True)
+    all_metrics = {}
+    for x_idx in x_indices:
+        X_2d = X_5d[:, :, x_idx, y_idx]   # (N_vpar, N_mu)
+        print(f"\n=== Slice x_idx={x_idx}, y_idx={y_idx}, shape={tuple(X_2d.shape)} ===")
 
-    _, eval_metrics = compressor.compress(X_2d, curr_output / "splats")
-    print(f"Splatting compression: {eval_metrics['mse']:.6f} MSE, {eval_metrics['psnr']:.2f} PSNR")
+        curr_output = output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}"
+        os.makedirs(curr_output, exist_ok=True)
 
-    json.dump(eval_metrics, open(curr_output / "eval_metrics.json", "w"), indent=4)
+        _, eval_metrics = compressor.compress(X_2d, curr_output / "splats")
+        print(f"Splatting compression: {eval_metrics['mse']:.6f} MSE, {eval_metrics['psnr']:.2f} PSNR")
 
-    X_hat = compressor.reconstruct(X_2d.shape)
+        # After first compression, reduce epochs
+        compressor.config["n_iters"] = 1000
 
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-    im0 = axes[0].imshow(X_2d.cpu().numpy(), aspect="auto")
-    axes[0].set_title("Original distribution")
-    axes[0].set_xlabel("μ")
-    axes[0].set_ylabel("v_par")
-    plt.colorbar(im0, ax=axes[0])
+        json.dump(eval_metrics, open(curr_output / "eval_metrics.json", "w"), indent=4)
+        all_metrics[f"x{x_idx}_y{y_idx}"] = eval_metrics
 
-    im1 = axes[1].imshow(X_hat.cpu().numpy(), aspect="auto")
-    axes[1].set_title(f"Splatting reconstruction (K={config['n_gaussians']})")
-    axes[1].set_xlabel("μ")
-    axes[1].set_ylabel("v_par")
-    plt.colorbar(im1, ax=axes[1])
+        X_hat = compressor.reconstruct(X_2d.shape)
 
-    plt.tight_layout()
-    plt.savefig(curr_output / "reconstruction.png", dpi=150)
-    plt.close()
-    print(f"Results saved to {curr_output}")
+        _, axes = plt.subplots(1, 2, figsize=(10, 4))
+        im0 = axes[0].imshow(X_2d.cpu().numpy(), aspect="auto")
+        axes[0].set_title("Original distribution")
+        axes[0].set_xlabel("μ")
+        axes[0].set_ylabel("v_par")
+        plt.colorbar(im0, ax=axes[0])
+
+        im1 = axes[1].imshow(X_hat.cpu().numpy(), aspect="auto")
+        axes[1].set_title(f"Splatting reconstruction (K={config['n_gaussians']})")
+        axes[1].set_xlabel("μ")
+        axes[1].set_ylabel("v_par")
+        plt.colorbar(im1, ax=axes[1])
+
+        plt.tight_layout()
+        plt.savefig(curr_output / "reconstruction.png", dpi=150)
+        plt.close()
+        print(f"Results saved to {curr_output}")
+
+    json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)
+    print(f"\nAll {N_X_SLICES} slices done. Aggregate metrics in {output / 'all_eval_metrics.json'}")
 
 
 if __name__ == "__main__":

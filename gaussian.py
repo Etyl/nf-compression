@@ -15,12 +15,14 @@ from tqdm import tqdm
 
 from modules.utils import get_coords
 
+
 @torch.no_grad()
 def compute_gaussian_weights(coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor) -> Tensor:
     weights = torch.zeros(mu.shape[0], device=coords.device)  # [K]
     for k in range(mu.shape[0]):
         weights[k] = rasterize_gaussian(coords, mu[k], scale[k], c[k]).abs().sum()
     return weights
+
 
 def rasterize_gaussian(coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor) -> Tensor:
     mu = mu[None, :]          # [1, 2]
@@ -30,6 +32,7 @@ def rasterize_gaussian(coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor) -> 
     dx, dy = diff[:, 0], diff[:, 1]  # [N]
     maha = (dx / scale[:, 0]) ** 2 + (dy / scale[:, 1]) ** 2
     return c * torch.exp(-0.5 * maha)
+
 
 class GaussianSplats2D(nn.Module):
     def __init__(self, n_gaussians: int, coords: Tensor, values: Tensor, init_scale: float = 0.2):
@@ -60,9 +63,13 @@ class GaussianSplattingCompressor:
         self.device = torch.device(
             config.get("device") or ("cuda" if torch.cuda.is_available() else "cpu")
         )
-        self._model: GaussianSplats2D | None = None
+        self.coords = get_coords(input_shape).to(self.device)
+        self._model: GaussianSplats2D = None
 
-    def _build_model(self, coords: Tensor, values: Tensor) -> GaussianSplats2D:
+    def _build_model(self, coords: Tensor, values: Tensor) -> None:
+        if self._model is not None:
+            return
+
         model = GaussianSplats2D(
             n_gaussians=int(self.config["n_gaussians"]),
             coords=coords,
@@ -74,7 +81,13 @@ class GaussianSplattingCompressor:
         if os.name == "posix":
             model = torch.compile(model, mode="reduce-overhead")
 
-        return model
+        self._model = model
+
+    @property
+    def model(self) -> GaussianSplats2D:
+        if self._model is None:
+            raise RuntimeError("model() called before compress(); no fitted model in memory.")
+        return self._model
 
     def compress(self, X: Tensor, output_dir: pathlib.Path) -> tuple[dict, dict]:
         min_val = X.min().item()
@@ -84,16 +97,13 @@ class GaussianSplattingCompressor:
         self.config["scale"] = scale
         self.config["min_val"] = min_val
 
-        coords = get_coords(X.shape).to(self.device)
         values = X_norm.reshape(-1).to(self.device)
-
-        model = self._build_model(coords, values)
-        self._model = model
+        self._build_model(self.coords, values)
 
         n_iters = int(self.config.get("n_iters", 2000))
         lr = float(self.config.get("lr", 1e-2))
         log_every = max(1, n_iters // 100)
-        optim = torch.optim.Adam(model.parameters(), lr=lr)
+        optim = torch.optim.Adam(self.model.parameters(), lr=lr)
 
         amp_dtype_map = {
             "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
@@ -114,6 +124,31 @@ class GaussianSplattingCompressor:
             )
             prof.__enter__()
 
+        log_metrics = bool(self.config.get("logging", False))
+        peak2 = float(X.abs().max().item()) ** 2
+        metrics_iters: list[int] = []
+        metrics_mse: list[float] = []
+        metrics_psnr: list[float] = []
+
+        if log_metrics:
+            with torch.no_grad():
+                init_pred = self.model(self.coords).cpu().numpy().reshape(self.input_shape)
+            init_pred = init_pred * scale + min_val
+            X_img = X.cpu().numpy().reshape(self.input_shape)
+            os.makedirs(output_dir, exist_ok=True)
+            fig, axes = plt.subplots(1, 2, figsize=(8, 4))
+            vmin, vmax = float(X_img.min()), float(X_img.max())
+            axes[0].imshow(X_img, cmap="gray", vmin=vmin, vmax=vmax)
+            axes[0].set_title("Original")
+            axes[0].axis("off")
+            axes[1].imshow(init_pred, cmap="gray", vmin=vmin, vmax=vmax)
+            axes[1].set_title("Initial approximation")
+            axes[1].axis("off")
+            fig.tight_layout()
+            plt.savefig(output_dir / "initial_approximation.svg")
+            plt.close()
+
+
         print(
             f"Optimizing {self.config['n_gaussians']} 2D gaussian splats "
             f"on {values.numel()} points for {n_iters} iters "
@@ -124,22 +159,26 @@ class GaussianSplattingCompressor:
         for it in pbar:
             optim.zero_grad(set_to_none=True)
             with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                pred = model(coords)
-                loss = ((pred - values) ** 2).mean()
-                loss += 0.001 * model.c.abs().mean()
+                pred = self.model(self.coords)
+                mse_norm = ((pred - values) ** 2).mean()
+                loss = mse_norm + 0.001 * self.model.c.abs().mean()
             loss.backward()
             optim.step()
             if profile:
                 prof.step()
-            if (it + 1) % log_every == 0:
-                pbar.set_postfix(loss=f"{loss.item():.3e}")
+            if log_metrics and (it + 1) % log_every == 0:
+                mse_it = float(mse_norm.detach().item()) * (scale ** 2)
+                psnr_it = 10 * log10(peak2 / mse_it) if mse_it > 0 else float("inf")
+                metrics_iters.append(it + 1)
+                metrics_mse.append(mse_it)
+                metrics_psnr.append(psnr_it)
         t_fit = time.perf_counter() - t0
         if profile:
             prof.__exit__(None, None, None)
         print(f"Optimization took {t_fit:.1f}s  (final loss={loss.item():.6e})")
 
         with torch.no_grad():
-            X_hat_norm = model(coords).cpu().numpy()
+            X_hat_norm = self.model(self.coords).cpu().numpy()
         X_hat = X_hat_norm * scale + min_val
         X_np = X.cpu().numpy().ravel()
         mse = float(np.mean((X_np - X_hat) ** 2))
@@ -153,17 +192,34 @@ class GaussianSplattingCompressor:
 
         os.makedirs(output_dir, exist_ok=True)
 
-        weights = compute_gaussian_weights(coords, model.mu, model.scale, model.c)
+        if log_metrics and metrics_iters:
+            fig, ax = plt.subplots()
+            ax.set_xlabel("Iteration")
+            ax.set_ylabel("PSNR (dB)", color="tab:red")
+            ax.plot(metrics_iters, metrics_psnr, color="tab:red", label="PSNR")
+            ax.tick_params(axis="y", labelcolor="tab:red")
+            plt.title("Training PSNR")
+            fig.tight_layout()
+            plt.savefig(output_dir / "training_metrics.svg")
+            plt.close()
+            np.savez(
+                output_dir / "training_metrics.npz",
+                iters=np.array(metrics_iters),
+                mse=np.array(metrics_mse),
+                psnr=np.array(metrics_psnr),
+            )
+
+        weights = compute_gaussian_weights(self.coords, self.model.mu, self.model.scale, self.model.c)
         weights = weights.detach().cpu().numpy()
 
         with torch.no_grad():
             idx_weights = np.argsort(weights)
             X_np = X.cpu().numpy()
             peak2 = np.abs(X_np).max() ** 2
-            X_rec = model(coords).detach().cpu().numpy().reshape(self.input_shape) * self.config["scale"] + self.config["min_val"]
+            X_rec = self.model(self.coords).detach().cpu().numpy().reshape(self.input_shape) * self.config["scale"] + self.config["min_val"]
             psnr_rec = [10 * log10(peak2 / np.mean((X_rec - X_np) ** 2))]
             for idx_weight in idx_weights:
-                x = rasterize_gaussian(coords, model.mu[idx_weight], model.scale[idx_weight], model.c[idx_weight])
+                x = rasterize_gaussian(self.coords, self.model.mu[idx_weight], self.model.scale[idx_weight], self.model.c[idx_weight])
                 X_rec -= x.cpu().numpy().reshape(self.input_shape) * self.config["scale"]
                 mse_rec = np.mean((X_rec - X_np) ** 2)
                 psnr_rec.append(10 * log10(peak2 / mse_rec))
@@ -193,8 +249,8 @@ class GaussianSplattingCompressor:
         os.makedirs(gaussians_dir, exist_ok=True)
         X_img = X.cpu().numpy().reshape(self.input_shape)
         H, W = self.input_shape
-        mu_np = model.mu.detach().cpu().numpy()
-        scale_np = model.scale.detach().cpu().numpy()
+        mu_np = self.model.mu.detach().cpu().numpy()
+        scale_np = self.model.scale.detach().cpu().numpy()
         for idx_weight in idx_weights:
             idx_weight = int(idx_weight)
             mu = mu_np[idx_weight]
@@ -214,7 +270,7 @@ class GaussianSplattingCompressor:
                 )
             )
             ax.set_title(
-                f"weight idx={idx_weight}, scale=({s[0]:.4f}, {s[1]:.4f}) \n mu=({mu[0]:.4f}, {mu[1]:.4f}) c={model.c[idx_weight].item():.4f}"
+                f"weight idx={idx_weight}, scale=({s[0]:.4f}, {s[1]:.4f}) \n mu=({mu[0]:.4f}, {mu[1]:.4f}) c={self.model.c[idx_weight].item():.4f}"
             )
             plt.tight_layout()
             plt.savefig(gaussians_dir / f"gaussian_{idx_weight:04d}.png")
@@ -222,9 +278,9 @@ class GaussianSplattingCompressor:
 
         np.savez_compressed(
             output_dir / "gaussians.npz",
-            mu=model.mu.detach().cpu().numpy(),
-            scale=model.scale.detach().cpu().numpy(),
-            c=model.c.detach().cpu().numpy(),
+            mu=self.model.mu.detach().cpu().numpy(),
+            scale=self.model.scale.detach().cpu().numpy(),
+            c=self.model.c.detach().cpu().numpy(),
         )
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 

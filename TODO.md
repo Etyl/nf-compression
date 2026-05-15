@@ -4,6 +4,5 @@ transformer init / foundation model for all modalities
 
 
 Splatting
-* sparse regularisation
 * pruning during training
-* train on multiple slices
+* constraint of moments (enforce M0 & M1)

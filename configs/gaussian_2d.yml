@@ -1,6 +1,7 @@
-n_gaussians: 60
+n_gaussians: 50
 n_iters: 20000
 lr: 1.0e-3
 init_scale: 0.2
 dtype: float32
-profile: true
+profile: false
+logging: true
