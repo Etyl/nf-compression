@@ -16,6 +16,11 @@ from tqdm import tqdm
 from modules.utils import get_coords
 
 
+SQRT2 = float(np.sqrt(2.0))
+PI_HALF = float(np.pi / 2.0)
+SQRT_PI_HALF = float(np.sqrt(np.pi / 2.0))
+
+
 def _image_axis(mu_ax: Tensor, mode: str) -> Tensor:
     if mode == "symmetry":
         # mirror at 0, wrap into [-0.5, 1.5]
@@ -48,24 +53,39 @@ def gaussian_image_positions(mu: Tensor, boundary: tuple) -> list:
 
 @torch.no_grad()
 def compute_gaussian_weights(
-    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor, boundary: tuple = ("none", "none")
+    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
+    boundary: tuple = ("none", "none"),
+    pixel_size: Tensor | None = None,
 ) -> Tensor:
     weights = torch.zeros(mu.shape[0], device=coords.device)  # [K]
     for k in range(mu.shape[0]):
-        weights[k] = rasterize_gaussian(coords, mu[k], scale[k], c[k], boundary).abs().sum()
+        weights[k] = rasterize_gaussian(
+            coords, mu[k], scale[k], c[k], boundary, pixel_size
+        ).abs().sum()
     return weights
 
 
 def rasterize_gaussian(
-    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor, boundary: tuple = ("none", "none")
+    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
+    boundary: tuple = ("none", "none"),
+    pixel_size: Tensor | None = None,
 ) -> Tensor:
-    scale_row = scale[None, :]  # [1, 2]
+    """If pixel_size is given, returns the gaussian's average over each
+    pixel [coord, coord + pixel_size] via the closed-form erf integral;
+    otherwise point-samples at coord."""
     total = torch.zeros(coords.shape[0], device=coords.device, dtype=coords.dtype)
     for mu_img in gaussian_image_positions(mu, boundary):
-        diff = coords - mu_img[None, :]  # [N, 2]
-        dx, dy = diff[:, 0], diff[:, 1]
-        maha = (dx / scale_row[:, 0]) ** 2 + (dy / scale_row[:, 1]) ** 2
-        total = total + c * torch.exp(-0.5 * maha)
+        if pixel_size is None:
+            diff = (coords - mu_img[None, :]) / scale[None, :]
+            maha = (diff * diff).sum(-1)
+            total = total + c * torch.exp(-0.5 * maha)
+        else:
+            sigma_sqrt2 = scale * SQRT2  # [2]
+            lo = (coords - mu_img[None, :]) / sigma_sqrt2[None, :]
+            hi = (coords + pixel_size[None, :] - mu_img[None, :]) / sigma_sqrt2[None, :]
+            de = torch.erf(hi) - torch.erf(lo)  # [N, 2]
+            coef = c * PI_HALF * scale[0] * scale[1] / (pixel_size[0] * pixel_size[1])
+            total = total + coef * de[:, 0] * de[:, 1]
     return total
 
 
@@ -75,6 +95,7 @@ class GaussianSplats2D(nn.Module):
         n_gaussians: int,
         coords: Tensor,
         values: Tensor,
+        pixel_size: Tensor,
         init_scale: float = 0.2,
         boundary: tuple = ("none", "none"),
     ):
@@ -91,9 +112,11 @@ class GaussianSplats2D(nn.Module):
         self.scale = nn.Parameter(torch.full((K, 2), float(init_scale), device=device))
         self.c = nn.Parameter(values.flatten()[idx].clone())
         self.boundary = tuple(boundary)
+        self.register_buffer("pixel_size", pixel_size.to(device))
 
     def forward(self, coords: Tensor) -> Tensor:
-        # coords: [N, 2] -> [N]
+        # coords: [N, 2] -> [N]. Returns the gaussian field's pixel-average
+        # over each pixel [coord, coord + pixel_size].
         images = gaussian_image_positions(self.mu, self.boundary)
         if len(images) == 1:
             mu_all = self.mu
@@ -103,9 +126,14 @@ class GaussianSplats2D(nn.Module):
             mu_all = torch.cat(images, dim=0)                       # [K*M, 2]
             c_all = self.c.repeat(len(images))                      # [K*M]
             scale_all = self.scale.repeat(len(images), 1)           # [K*M, 2]
-        diff = (coords[:, None, :] - mu_all[None, :, :]) / scale_all[None, :, :]
-        maha = (diff * diff).sum(-1)
-        return (c_all[None, :] * torch.exp(-0.5 * maha)).sum(dim=1)
+        sigma_sqrt2 = scale_all * SQRT2                             # [K*M, 2]
+        lo = (coords[:, None, :] - mu_all[None, :, :]) / sigma_sqrt2[None, :, :]
+        hi = (coords[:, None, :] + self.pixel_size[None, None, :] - mu_all[None, :, :]) / sigma_sqrt2[None, :, :]
+        de = torch.erf(hi) - torch.erf(lo)                          # [N, K*M, 2]
+        coef = c_all * PI_HALF * scale_all[:, 0] * scale_all[:, 1] / (
+            self.pixel_size[0] * self.pixel_size[1]
+        )                                                            # [K*M]
+        return (coef[None, :] * de[..., 0] * de[..., 1]).sum(dim=1)
 
 
 class GaussianSplattingCompressor:
@@ -135,6 +163,12 @@ class GaussianSplattingCompressor:
                 coords[:, ax] = (coords[:, ax] + 1.0) / 2.0
         return coords
 
+    def _pixel_size(self, shape: tuple[int, ...]) -> Tensor:
+        # Per-axis pixel width: 1/N on symmetry axes, 2/N elsewhere.
+        steps = [(1.0 if m == "symmetry" else 2.0) / shape[ax]
+                 for ax, m in enumerate(self.boundary)]
+        return torch.tensor(steps, device=self.device, dtype=torch.float32)
+
     def _build_model(self, coords: Tensor, values: Tensor) -> None:
         if self._model is not None:
             return
@@ -143,6 +177,7 @@ class GaussianSplattingCompressor:
             n_gaussians=int(self.config["n_gaussians"]),
             coords=coords,
             values=values,
+            pixel_size=self._pixel_size(self.input_shape),
             init_scale=float(self.config.get("init_scale", 0.2)),
             boundary=self.boundary,
         ).to(self.device)
@@ -288,7 +323,8 @@ class GaussianSplattingCompressor:
         )
 
         weights = compute_gaussian_weights(
-            self.coords, self.model.mu, self.model.scale, self.model.c, self.boundary
+            self.coords, self.model.mu, self.model.scale, self.model.c,
+            self.boundary, self.model.pixel_size,
         )
         weights = weights.detach().cpu().numpy()
 
@@ -305,6 +341,7 @@ class GaussianSplattingCompressor:
                     self.model.scale[idx_weight],
                     self.model.c[idx_weight],
                     self.boundary,
+                    self.model.pixel_size,
                 )
                 X_rec -= x.cpu().numpy().reshape(self.input_shape) * self.config["scale"]
                 mse_rec = np.mean((X_rec - X_np) ** 2)
@@ -383,28 +420,21 @@ class GaussianSplattingCompressor:
         return train_metrics, eval_metrics
 
     def compute_moments(self, X: Tensor) -> dict:
-        """Order-0 (mass) and order-1 (∫ coord · f) moments of the field, in
+        """Order-0 (∫ f) and order-1 (∫ coord · f) moments of the field, in
         normalized space, evaluated three ways:
-          - discrete sum on the base tensor;
-          - discrete sum on the reconstructed tensor;
-          - analytical closed form from the fitted gaussian parameters.
-
-        Discrete moments are weighted by pixel area so they match the
-        continuous integrals. The analytical form uses ∫_R² f = c·2π·sx·sy
-        per gaussian (originals only); boundary images are not included
-        because for "symmetry"/"periodicity" the original + its images
-        integrate over the coord domain to the original's R² mass.
+          - midpoint sum on the base tensor (weight = pixel center);
+          - midpoint sum on the reconstructed tensor;
+          - closed-form ∫_domain over all boundary images of each gaussian.
         """
         X_norm = (X.reshape(-1).to(self.device) - self.config["min_val"]) / self.config["scale"]
 
-        H, W = self.input_shape
-        step_y = (1.0 if self.boundary[0] == "symmetry" else 2.0) / H
-        step_x = (1.0 if self.boundary[1] == "symmetry" else 2.0) / W
-        pixel_area = step_y * step_x
+        pixel_size = self._pixel_size(self.input_shape)         # [2]
+        pixel_area = (pixel_size[0] * pixel_size[1]).item()
+        pixel_center = self.coords + 0.5 * pixel_size[None, :]  # [N, 2]
 
         def discrete(values: Tensor) -> dict:
             m0 = (values.sum() * pixel_area).item()
-            m1 = (self.coords * values[:, None]).sum(dim=0) * pixel_area  # [2]
+            m1 = (pixel_center * values[:, None]).sum(dim=0) * pixel_area  # [2]
             return {"M0": m0, "M1_axis0": m1[0].item(), "M1_axis1": m1[1].item()}
 
         base = discrete(X_norm)
@@ -412,15 +442,32 @@ class GaussianSplattingCompressor:
             X_hat_norm = self.model(self.coords)
         reconstructed = discrete(X_hat_norm)
 
-        mu = self.model.mu.detach()
-        scale = self.model.scale.detach()
-        c = self.model.c.detach()
-        mass = c * 2.0 * np.pi * scale[:, 0] * scale[:, 1]  # [K]
-        m1_g = (mass[:, None] * mu).sum(dim=0)
+        # Domain extent per axis (matches the coord remap done in _make_coords).
+        a_y, b_y = (0.0, 1.0) if self.boundary[0] == "symmetry" else (-1.0, 1.0)
+        a_x, b_x = (0.0, 1.0) if self.boundary[1] == "symmetry" else (-1.0, 1.0)
+
+        images = gaussian_image_positions(self.model.mu.detach(), self.boundary)
+        mu_all = torch.cat(images, dim=0)                                # [K*M, 2]
+        c_all = self.model.c.detach().repeat(len(images))                # [K*M]
+        scale_all = self.model.scale.detach().repeat(len(images), 1)     # [K*M, 2]
+
+        def axis_int(mu: Tensor, sigma: Tensor, a: float, b: float) -> tuple[Tensor, Tensor]:
+            # Returns (∫_a^b g, ∫_a^b y·g) for g(y) = exp(-0.5·((y-μ)/σ)²).
+            za = (a - mu) / (sigma * SQRT2)
+            zb = (b - mu) / (sigma * SQRT2)
+            int_g = sigma * SQRT_PI_HALF * (torch.erf(zb) - torch.erf(za))
+            exp_a = torch.exp(-0.5 * ((a - mu) / sigma) ** 2)
+            exp_b = torch.exp(-0.5 * ((b - mu) / sigma) ** 2)
+            int_yg = sigma * sigma * (exp_a - exp_b) + mu * int_g
+            return int_g, int_yg
+
+        Iy, IyY = axis_int(mu_all[:, 0], scale_all[:, 0], a_y, b_y)
+        Ix, IxX = axis_int(mu_all[:, 1], scale_all[:, 1], a_x, b_x)
+
         gaussian = {
-            "M0": mass.sum().item(),
-            "M1_axis0": m1_g[0].item(),
-            "M1_axis1": m1_g[1].item(),
+            "M0":       (c_all * Iy  * Ix ).sum().item(),
+            "M1_axis0": (c_all * IyY * Ix ).sum().item(),
+            "M1_axis1": (c_all * Iy  * IxX).sum().item(),
         }
 
         return {"base": base, "reconstructed": reconstructed, "gaussian": gaussian}
