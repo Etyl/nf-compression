@@ -117,8 +117,11 @@ class GaussianSplats2D(nn.Module):
         self.c = nn.Parameter(torch.gather(values, 1, idx).clone())                    # (B, K)
         self.boundary = tuple(boundary)
 
-    def forward(self, coords: Tensor) -> Tensor:
-        """coords: (N, 2) shared across batch -> (B, N) field at pixel centers."""
+    def forward(self, coords_y: Tensor, coords_x: Tensor) -> Tensor:
+        """Factored eval on a regular grid (diagonal covariance).
+        coords_y (H,), coords_x (W,) → (B, H, W) field at pixel centers.
+        Drops the exp count from B·H·W·K·M to B·(H+W)·K·M and contracts
+        the (H,W) outer product via a batched matmul."""
         images = gaussian_image_positions(self.mu, self.boundary)   # list of (B, K, 2)
         M = len(images)
         if M == 1:
@@ -127,10 +130,12 @@ class GaussianSplats2D(nn.Module):
             mu_all = torch.cat(images, dim=1)                       # (B, K*M, 2)
             c_all = self.c.repeat(1, M)                             # (B, K*M)
             scale_all = self.scale.repeat(1, M, 1)                  # (B, K*M, 2)
-        # Broadcast to (B, N, K*M, 2) via (1, N, 1, 2) op (B, 1, K*M, 2).
-        diff = (coords[None, :, None, :] - mu_all[:, None, :, :]) / scale_all[:, None, :, :]
-        maha = (diff * diff).sum(-1)                                # (B, N, K*M)
-        return (c_all[:, None, :] * torch.exp(-0.5 * maha)).sum(dim=-1)   # (B, N)
+        dy = (coords_y[None, :, None] - mu_all[:, None, :, 0]) / scale_all[:, None, :, 0]
+        gy = torch.exp(-0.5 * dy * dy)                              # (B, H, K*M)
+        dx = (coords_x[None, :, None] - mu_all[:, None, :, 1]) / scale_all[:, None, :, 1]
+        gx = torch.exp(-0.5 * dx * dx)                              # (B, W, K*M)
+        # sum_k c[b,k]·gy[b,h,k]·gx[b,w,k] — a (K*M)-contraction = batched matmul.
+        return torch.einsum("bhk,bwk->bhw", gy, gx * c_all[:, None, :])
 
 
 class GaussianSplattingCompressor:
@@ -151,6 +156,7 @@ class GaussianSplattingCompressor:
                 raise ValueError(f"boundary entry {b!r} not in {allowed}")
         self.config["boundary"] = list(self.boundary)
         self.coords = self._make_coords(self.input_shape)
+        self.coords_y, self.coords_x = self._make_coords_1d(self.input_shape)
         self._model: GaussianSplats2D = None
         # Per-slice normalization parameters cached after compress().
         self._scale: Tensor | None = None    # (B,)
@@ -163,6 +169,16 @@ class GaussianSplattingCompressor:
             if mode == "symmetry":
                 coords[:, ax] = (coords[:, ax] + 1.0) / 2.0
         return coords
+
+    def _make_coords_1d(self, shape: tuple[int, ...]) -> tuple[Tensor, Tensor]:
+        """Per-axis 1D coords (y_axis (H,), x_axis (W,)) matching `_make_coords`."""
+        axes = []
+        for ax, mode in enumerate(self.boundary):
+            a = 2.0 * torch.arange(shape[ax], device=self.device, dtype=torch.float32) / shape[ax] - 1.0
+            if mode == "symmetry":
+                a = (a + 1.0) / 2.0
+            axes.append(a)
+        return axes[0], axes[1]
 
     def _pixel_size(self, shape: tuple[int, ...]) -> Tensor:
         steps = [(1.0 if m == "symmetry" else 2.0) / shape[ax]
@@ -260,10 +276,10 @@ class GaussianSplattingCompressor:
 
         if log_metrics:
             with torch.no_grad():
-                init_pred = self.model(self.coords)                          # (B, N)
+                init_pred = self.model(self.coords_y, self.coords_x)         # (B, H, W)
             init_pred_imgs = (
-                init_pred * scale[:, None] + min_val[:, None]
-            ).reshape(B, *self.input_shape).cpu().numpy()
+                init_pred * scale[:, None, None] + min_val[:, None, None]
+            ).cpu().numpy()
             X_imgs = X.cpu().numpy().reshape(B, *self.input_shape)
             for b in range(B):
                 os.makedirs(output_dirs[b], exist_ok=True)
@@ -289,7 +305,7 @@ class GaussianSplattingCompressor:
         for it in pbar:
             optim.zero_grad(set_to_none=True)
             with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                pred = self.model(self.coords)                                # (B, N)
+                pred = self.model(self.coords_y, self.coords_x).flatten(1)     # (B, N)
                 mse_per_slice = ((pred - values) ** 2).mean(dim=-1)            # (B,)
                 # Sum across slices — params are independent per slice, so each
                 # slice's gradient comes from its own term.
@@ -313,7 +329,7 @@ class GaussianSplattingCompressor:
 
         # Per-slice final metrics on the original (unnormalized) scale.
         with torch.no_grad():
-            X_hat_norm = self.model(self.coords)                              # (B, N)
+            X_hat_norm = self.model(self.coords_y, self.coords_x).flatten(1)  # (B, N)
         X_hat = X_hat_norm * scale[:, None] + min_val[:, None]                # (B, N)
         mse_final = ((X_hat - X_flat) ** 2).mean(dim=-1).detach().cpu().numpy()  # (B,)
 
@@ -500,7 +516,7 @@ class GaussianSplattingCompressor:
 
         base = discrete(X_norm)
         with torch.no_grad():
-            X_hat_norm = self.model(self.coords)                                           # (B, N)
+            X_hat_norm = self.model(self.coords_y, self.coords_x).flatten(1)               # (B, N)
         reconstructed = discrete(X_hat_norm)
 
         a_y, b_y = (0.0, 1.0) if self.boundary[0] == "symmetry" else (-1.0, 1.0)
@@ -536,10 +552,10 @@ class GaussianSplattingCompressor:
         if self._model is None:
             raise RuntimeError("reconstruct() called before compress(); no fitted model in memory.")
         spatial = tuple(shape) if len(shape) == 2 else tuple(shape[1:])
-        coords = self._make_coords(spatial)
+        coords_y, coords_x = self._make_coords_1d(spatial)
         with torch.no_grad():
-            X_hat = self._model(coords)                                                    # (B, N)
+            X_hat = self._model(coords_y, coords_x)                                        # (B, H, W)
         scale = self._scale.to(X_hat)
         min_val = self._min_val.to(X_hat)
-        X_hat = X_hat * scale[:, None] + min_val[:, None]
-        return X_hat.reshape(X_hat.shape[0], *spatial).cpu()
+        X_hat = X_hat * scale[:, None, None] + min_val[:, None, None]
+        return X_hat.cpu()
