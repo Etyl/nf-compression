@@ -356,10 +356,13 @@ class GaussianSplattingCompressor:
                 "mse": mse_b,
                 "psnr": psnr_b,
                 "time": t_fit,
-                "M0_error": float(abs(moments["base"]["M0"][b] - moments["reconstructed"]["M0"][b])),
-                "M0_error_gauss": float(abs(moments["base"]["M0"][b] - moments["gaussian"]["M0"][b])),
-                "M1_error": float(abs(moments["base"]["M1_axis0"][b] - moments["reconstructed"]["M1_axis0"][b])),
-                "M1_error_gauss": float(abs(moments["base"]["M1_axis0"][b] - moments["gaussian"]["M1_axis0"][b])),
+                "M0_base": moments["base"]["M0"][b],
+                "M0_reconstructed": moments["reconstructed"]["M0"][b],
+                "M0_gaussian": moments["gaussian"]["M0"][b],
+                # TODO check if right axis for M1 error
+                "M1_base": moments["base"]["M1_axis0"][b],
+                "M1_reconstructed": moments["reconstructed"]["M1_axis0"][b],
+                "M1_gaussian": moments["gaussian"]["M1_axis0"][b],
             })
             train_metrics_list.append({"loss": float(loss.item()), "time": t_fit})
 
