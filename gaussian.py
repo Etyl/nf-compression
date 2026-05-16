@@ -16,26 +16,68 @@ from tqdm import tqdm
 from modules.utils import get_coords
 
 
+def _image_axis(mu_ax: Tensor, mode: str) -> Tensor:
+    if mode == "symmetry":
+        # mirror at 0, wrap into [-0.5, 1.5]
+        return ((-mu_ax + 0.5) % 2.0) - 0.5
+    if mode == "periodicity":
+        # nearest periodic image one period away on the opposite side of zero
+        return torch.where(mu_ax < 0, mu_ax + 2.0, mu_ax - 2.0)
+    raise ValueError(f"unknown boundary mode: {mode}")
+
+
+def _replicate_axis(mu: Tensor, ax_idx: int, mode: str) -> Tensor:
+    new_ax = _image_axis(mu[..., ax_idx], mode)
+    other = mu[..., 1 - ax_idx]
+    if ax_idx == 0:
+        return torch.stack([new_ax, other], dim=-1)
+    return torch.stack([other, new_ax], dim=-1)
+
+
+def gaussian_image_positions(mu: Tensor, boundary: tuple) -> list:
+    """For mu of shape [..., 2] and a per-axis boundary tuple, returns
+    a list of mu tensors: the original plus one duplicate per non-"none" axis,
+    forming the full cross product (1, 2, or 4 entries)."""
+    images = [mu]
+    for ax_idx, mode in enumerate(boundary):
+        if mode == "none":
+            continue
+        images = images + [_replicate_axis(m, ax_idx, mode) for m in images]
+    return images
+
+
 @torch.no_grad()
-def compute_gaussian_weights(coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor) -> Tensor:
+def compute_gaussian_weights(
+    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor, boundary: tuple = ("none", "none")
+) -> Tensor:
     weights = torch.zeros(mu.shape[0], device=coords.device)  # [K]
     for k in range(mu.shape[0]):
-        weights[k] = rasterize_gaussian(coords, mu[k], scale[k], c[k]).abs().sum()
+        weights[k] = rasterize_gaussian(coords, mu[k], scale[k], c[k], boundary).abs().sum()
     return weights
 
 
-def rasterize_gaussian(coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor) -> Tensor:
-    mu = mu[None, :]          # [1, 2]
-    scale = scale[None, :]    # [1, 2]
-
-    diff = coords - mu  # [N, 2]
-    dx, dy = diff[:, 0], diff[:, 1]  # [N]
-    maha = (dx / scale[:, 0]) ** 2 + (dy / scale[:, 1]) ** 2
-    return c * torch.exp(-0.5 * maha)
+def rasterize_gaussian(
+    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor, boundary: tuple = ("none", "none")
+) -> Tensor:
+    scale_row = scale[None, :]  # [1, 2]
+    total = torch.zeros(coords.shape[0], device=coords.device, dtype=coords.dtype)
+    for mu_img in gaussian_image_positions(mu, boundary):
+        diff = coords - mu_img[None, :]  # [N, 2]
+        dx, dy = diff[:, 0], diff[:, 1]
+        maha = (dx / scale_row[:, 0]) ** 2 + (dy / scale_row[:, 1]) ** 2
+        total = total + c * torch.exp(-0.5 * maha)
+    return total
 
 
 class GaussianSplats2D(nn.Module):
-    def __init__(self, n_gaussians: int, coords: Tensor, values: Tensor, init_scale: float = 0.2):
+    def __init__(
+        self,
+        n_gaussians: int,
+        coords: Tensor,
+        values: Tensor,
+        init_scale: float = 0.2,
+        boundary: tuple = ("none", "none"),
+    ):
         super().__init__()
         device = values.device
         K = n_gaussians
@@ -48,12 +90,22 @@ class GaussianSplats2D(nn.Module):
         self.mu = nn.Parameter(coords[idx].clone())
         self.scale = nn.Parameter(torch.full((K, 2), float(init_scale), device=device))
         self.c = nn.Parameter(values.flatten()[idx].clone())
+        self.boundary = tuple(boundary)
 
     def forward(self, coords: Tensor) -> Tensor:
         # coords: [N, 2] -> [N]
-        diff = (coords[:, None, :] - self.mu[None, :, :]) / self.scale[None, :, :]
+        images = gaussian_image_positions(self.mu, self.boundary)
+        if len(images) == 1:
+            mu_all = self.mu
+            c_all = self.c
+            scale_all = self.scale
+        else:
+            mu_all = torch.cat(images, dim=0)                       # [K*M, 2]
+            c_all = self.c.repeat(len(images))                      # [K*M]
+            scale_all = self.scale.repeat(len(images), 1)           # [K*M, 2]
+        diff = (coords[:, None, :] - mu_all[None, :, :]) / scale_all[None, :, :]
         maha = (diff * diff).sum(-1)
-        return (self.c[None, :] * torch.exp(-0.5 * maha)).sum(dim=1)
+        return (c_all[None, :] * torch.exp(-0.5 * maha)).sum(dim=1)
 
 
 class GaussianSplattingCompressor:
@@ -63,8 +115,25 @@ class GaussianSplattingCompressor:
         self.device = torch.device(
             config.get("device") or ("cuda" if torch.cuda.is_available() else "cpu")
         )
-        self.coords = get_coords(input_shape).to(self.device)
+        raw_boundary = self.config.get("boundary") or ["none", "none"]
+        if len(raw_boundary) != 2:
+            raise ValueError(f"boundary must have 2 entries, got {raw_boundary}")
+        allowed = {"none", "symmetry", "periodicity"}
+        self.boundary = tuple((b if b is not None else "none").lower() for b in raw_boundary)
+        for b in self.boundary:
+            if b not in allowed:
+                raise ValueError(f"boundary entry {b!r} not in {allowed}")
+        self.config["boundary"] = list(self.boundary)
+        self.coords = self._make_coords(input_shape)
         self._model: GaussianSplats2D = None
+
+    def _make_coords(self, shape: tuple[int, ...]) -> Tensor:
+        # get_coords returns each axis in [-1, 1); remap symmetry axes to [0, 1).
+        coords = get_coords(shape).to(self.device)
+        for ax, mode in enumerate(self.boundary):
+            if mode == "symmetry":
+                coords[:, ax] = (coords[:, ax] + 1.0) / 2.0
+        return coords
 
     def _build_model(self, coords: Tensor, values: Tensor) -> None:
         if self._model is not None:
@@ -75,6 +144,7 @@ class GaussianSplattingCompressor:
             coords=coords,
             values=values,
             init_scale=float(self.config.get("init_scale", 0.2)),
+            boundary=self.boundary,
         ).to(self.device)
 
         # Check if os is Linux
@@ -209,7 +279,9 @@ class GaussianSplattingCompressor:
                 psnr=np.array(metrics_psnr),
             )
 
-        weights = compute_gaussian_weights(self.coords, self.model.mu, self.model.scale, self.model.c)
+        weights = compute_gaussian_weights(
+            self.coords, self.model.mu, self.model.scale, self.model.c, self.boundary
+        )
         weights = weights.detach().cpu().numpy()
 
         with torch.no_grad():
@@ -219,7 +291,13 @@ class GaussianSplattingCompressor:
             X_rec = self.model(self.coords).detach().cpu().numpy().reshape(self.input_shape) * self.config["scale"] + self.config["min_val"]
             psnr_rec = [10 * log10(peak2 / np.mean((X_rec - X_np) ** 2))]
             for idx_weight in idx_weights:
-                x = rasterize_gaussian(self.coords, self.model.mu[idx_weight], self.model.scale[idx_weight], self.model.c[idx_weight])
+                x = rasterize_gaussian(
+                    self.coords,
+                    self.model.mu[idx_weight],
+                    self.model.scale[idx_weight],
+                    self.model.c[idx_weight],
+                    self.boundary,
+                )
                 X_rec -= x.cpu().numpy().reshape(self.input_shape) * self.config["scale"]
                 mse_rec = np.mean((X_rec - X_np) ** 2)
                 psnr_rec.append(10 * log10(peak2 / mse_rec))
@@ -251,19 +329,29 @@ class GaussianSplattingCompressor:
         H, W = self.input_shape
         mu_np = self.model.mu.detach().cpu().numpy()
         scale_np = self.model.scale.detach().cpu().numpy()
+
+        def coord_to_pixel(v: float, size: int, mode: str) -> float:
+            # symmetry: coord in [0, 1] -> pixel in [0, size]
+            # else:     coord in [-1, 1] -> pixel in [0, size]
+            return v * size if mode == "symmetry" else (v + 1.0) * size / 2.0
+
+        def scale_to_pixel(v: float, size: int, mode: str) -> float:
+            # gaussian "scale" is half-width in coord units; convert to pixels
+            return v * size if mode == "symmetry" else v * size / 2.0
+
         for idx_weight in idx_weights:
             idx_weight = int(idx_weight)
             mu = mu_np[idx_weight]
             s = scale_np[idx_weight]
-            cy = (mu[0] + 1) * H / 2
-            cx = (mu[1] + 1) * W / 2
+            cy = coord_to_pixel(mu[0], H, self.boundary[0])
+            cx = coord_to_pixel(mu[1], W, self.boundary[1])
             _, ax = plt.subplots()
             ax.imshow(X_img, cmap="gray")
             ax.add_patch(
                 Ellipse(
                     (cx, cy),
-                    width=2 * s[1] * W / 2,
-                    height=2 * s[0] * H / 2,
+                    width=2 * scale_to_pixel(s[1], W, self.boundary[1]),
+                    height=2 * scale_to_pixel(s[0], H, self.boundary[0]),
                     edgecolor="red",
                     facecolor="none",
                     linewidth=1.5,
@@ -289,7 +377,7 @@ class GaussianSplattingCompressor:
     def reconstruct(self, shape: tuple[int, ...]) -> Tensor:
         if self._model is None:
             raise RuntimeError("reconstruct() called before compress(); no fitted model in memory.")
-        coords = get_coords(shape).to(self.device)
+        coords = self._make_coords(shape)
         with torch.no_grad():
             X_hat = self._model(coords)
         X_hat = X_hat * self.config["scale"] + self.config["min_val"]

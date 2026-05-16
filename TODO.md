@@ -5,4 +5,4 @@ transformer init / foundation model for all modalities
 
 Splatting
 * pruning during training
-* constraint of moments (enforce M0 & M1)
+* constraint of moments (enforce M0 & M1) -> symetry on mu axis?

@@ -4,4 +4,11 @@ lr: 1.0e-3
 init_scale: 0.2
 dtype: float32
 profile: false
-logging: true
+logging: false
+# Boundary mode per axis (axis 0 = rows, axis 1 = cols).
+# Each entry is one of: "none", "symmetry", "periodicity".
+# "symmetry": axis is normalised to [0, 1] (instead of [-1, 1]); each gaussian
+#   gets a mirror image at -mu, wrapped into [-0.5, 1.5].
+# "periodicity": axis stays in [-1, 1]; each gaussian gets a periodic copy at
+#   mu+2 if mu<0 else mu-2 (the nearest image one period away on the other side).
+boundary: ["none", "symmetry"]
