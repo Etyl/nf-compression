@@ -3,6 +3,7 @@ n_iters: 20000
 lr: 1.0e-3
 init_scale: 0.2
 dtype: float32
+pixel_integral: true
 profile: false
 logging: false
 save_slice_info: false
