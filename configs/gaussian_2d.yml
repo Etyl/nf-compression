@@ -1,10 +1,11 @@
 n_gaussians: 50
-n_iters: 20000
+n_iters: 2000
 lr: 1.0e-3
 init_scale: 0.2
 dtype: float32
 profile: false
 logging: false
+save_slice_info: false
 # Boundary mode per axis (axis 0 = rows, axis 1 = cols).
 # Each entry is one of: "none", "symmetry", "periodicity".
 # "symmetry": axis is normalised to [0, 1] (instead of [-1, 1]); each gaussian

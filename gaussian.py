@@ -40,9 +40,9 @@ def _replicate_axis(mu: Tensor, ax_idx: int, mode: str) -> Tensor:
 
 
 def gaussian_image_positions(mu: Tensor, boundary: tuple) -> list:
-    """For mu of shape [..., 2] and a per-axis boundary tuple, returns
-    a list of mu tensors: the original plus one duplicate per non-"none" axis,
-    forming the full cross product (1, 2, or 4 entries)."""
+    """For mu of shape [..., 2] (any leading dims, e.g. (K, 2) or (B, K, 2)),
+    returns a list of mu tensors: the original plus one duplicate per non-"none"
+    axis, forming the full cross product (1, 2, or 4 entries)."""
     images = [mu]
     for ax_idx, mode in enumerate(boundary):
         if mode == "none":
@@ -51,28 +51,13 @@ def gaussian_image_positions(mu: Tensor, boundary: tuple) -> list:
     return images
 
 
-@torch.no_grad()
-def compute_gaussian_weights(
-    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
-    boundary: tuple = ("none", "none"),
-    pixel_size: Tensor | None = None,
-) -> Tensor:
-    weights = torch.zeros(mu.shape[0], device=coords.device)  # [K]
-    for k in range(mu.shape[0]):
-        weights[k] = rasterize_gaussian(
-            coords, mu[k], scale[k], c[k], boundary, pixel_size
-        ).abs().sum()
-    return weights
-
-
 def rasterize_gaussian(
     coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
     boundary: tuple = ("none", "none"),
     pixel_size: Tensor | None = None,
 ) -> Tensor:
-    """If pixel_size is given, returns the gaussian's average over each
-    pixel [coord, coord + pixel_size] via the closed-form erf integral;
-    otherwise point-samples at coord."""
+    """Per-gaussian rasterizer. mu (2,), scale (2,), c scalar; returns (N,).
+    Kept scalar (used by the post-fit per-gaussian peel-off analysis)."""
     total = torch.zeros(coords.shape[0], device=coords.device, dtype=coords.dtype)
     for mu_img in gaussian_image_positions(mu, boundary):
         if pixel_size is None:
@@ -80,16 +65,53 @@ def rasterize_gaussian(
             maha = (diff * diff).sum(-1)
             total = total + c * torch.exp(-0.5 * maha)
         else:
-            sigma_sqrt2 = scale * SQRT2  # [2]
+            sigma_sqrt2 = scale * SQRT2
             lo = (coords - mu_img[None, :]) / sigma_sqrt2[None, :]
             hi = (coords + pixel_size[None, :] - mu_img[None, :]) / sigma_sqrt2[None, :]
-            de = torch.erf(hi) - torch.erf(lo)  # [N, 2]
+            de = torch.erf(hi) - torch.erf(lo)
             coef = c * PI_HALF * scale[0] * scale[1] / (pixel_size[0] * pixel_size[1])
             total = total + coef * de[:, 0] * de[:, 1]
     return total
 
 
+@torch.no_grad()
+def compute_gaussian_weights(
+    coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
+    boundary: tuple = ("none", "none"),
+    pixel_size: Tensor | None = None,
+) -> Tensor:
+    """Vectorized over (B, K). weight[b, k] = ∑_pixels |g_{b,k}(pixel)|, where
+    g_{b,k} folds in all boundary images of gaussian k of slice b.
+    Accepts either:
+      - mu (K, 2),    scale (K, 2),    c (K,)     → returns (K,)
+      - mu (B, K, 2), scale (B, K, 2), c (B, K)   → returns (B, K)"""
+    batched = mu.dim() == 3
+    if not batched:
+        mu, scale, c = mu[None], scale[None], c[None]
+    B, K = c.shape
+    sigma_sqrt2 = scale * SQRT2  # (B, K, 2)
+    field = torch.zeros(B, coords.shape[0], K, device=coords.device, dtype=coords.dtype)
+    for mu_img in gaussian_image_positions(mu, boundary):
+        if pixel_size is None:
+            diff = (coords[None, :, None, :] - mu_img[:, None, :, :]) / scale[:, None, :, :]
+            maha = (diff * diff).sum(-1)                                                   # (B, N, K)
+            field = field + c[:, None, :] * torch.exp(-0.5 * maha)
+        else:
+            lo = (coords[None, :, None, :] - mu_img[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
+            hi = (coords[None, :, None, :] + pixel_size[None, None, None, :]
+                  - mu_img[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
+            de = torch.erf(hi) - torch.erf(lo)                                              # (B, N, K, 2)
+            coef = c * PI_HALF * scale[..., 0] * scale[..., 1] / (pixel_size[0] * pixel_size[1])  # (B, K)
+            field = field + coef[:, None, :] * de[..., 0] * de[..., 1]
+    weights = field.abs().sum(dim=1)  # (B, K)
+    return weights if batched else weights[0]
+
+
 class GaussianSplats2D(nn.Module):
+    """A bank of B independent gaussian splat fits over a shared (H, W) grid.
+    All parameters carry a leading batch dim so the forward pass evaluates the
+    B fits in one fused pass — `mu` (B, K, 2), `scale` (B, K, 2), `c` (B, K)."""
+
     def __init__(
         self,
         n_gaussians: int,
@@ -101,45 +123,49 @@ class GaussianSplats2D(nn.Module):
     ):
         super().__init__()
         device = values.device
+        if values.dim() == 1:
+            values = values[None]
+        B = values.shape[0]
         K = n_gaussians
 
-        # Importance-sample init positions by |value| so splats start where signal is.
-        probs = values.abs().flatten().clamp(min=1e-12)
-        probs = probs / probs.sum()
-        idx = torch.multinomial(probs, K, replacement=True)
+        # Per-slice importance-sampled init by |value|.
+        probs = values.abs().clamp(min=1e-12)
+        probs = probs / probs.sum(dim=-1, keepdim=True)        # (B, N)
+        idx = torch.multinomial(probs, K, replacement=True)    # (B, K)
 
-        self.mu = nn.Parameter(coords[idx].clone())
-        self.scale = nn.Parameter(torch.full((K, 2), float(init_scale), device=device))
-        self.c = nn.Parameter(values.flatten()[idx].clone())
+        self.mu = nn.Parameter(coords[idx].clone())                                    # (B, K, 2)
+        self.scale = nn.Parameter(torch.full((B, K, 2), float(init_scale), device=device))
+        self.c = nn.Parameter(torch.gather(values, 1, idx).clone())                    # (B, K)
         self.boundary = tuple(boundary)
         self.register_buffer("pixel_size", pixel_size.to(device))
 
     def forward(self, coords: Tensor) -> Tensor:
-        # coords: [N, 2] -> [N]. Returns the gaussian field's pixel-average
-        # over each pixel [coord, coord + pixel_size].
-        images = gaussian_image_positions(self.mu, self.boundary)
-        if len(images) == 1:
-            mu_all = self.mu
-            c_all = self.c
-            scale_all = self.scale
+        """coords: (N, 2) shared across batch -> (B, N) pixel-averaged field."""
+        images = gaussian_image_positions(self.mu, self.boundary)   # list of (B, K, 2)
+        M = len(images)
+        if M == 1:
+            mu_all, c_all, scale_all = self.mu, self.c, self.scale
         else:
-            mu_all = torch.cat(images, dim=0)                       # [K*M, 2]
-            c_all = self.c.repeat(len(images))                      # [K*M]
-            scale_all = self.scale.repeat(len(images), 1)           # [K*M, 2]
-        sigma_sqrt2 = scale_all * SQRT2                             # [K*M, 2]
-        lo = (coords[:, None, :] - mu_all[None, :, :]) / sigma_sqrt2[None, :, :]
-        hi = (coords[:, None, :] + self.pixel_size[None, None, :] - mu_all[None, :, :]) / sigma_sqrt2[None, :, :]
-        de = torch.erf(hi) - torch.erf(lo)                          # [N, K*M, 2]
-        coef = c_all * PI_HALF * scale_all[:, 0] * scale_all[:, 1] / (
+            mu_all = torch.cat(images, dim=1)                       # (B, K*M, 2)
+            c_all = self.c.repeat(1, M)                             # (B, K*M)
+            scale_all = self.scale.repeat(1, M, 1)                  # (B, K*M, 2)
+        sigma_sqrt2 = scale_all * SQRT2                             # (B, K*M, 2)
+        # Broadcast to (B, N, K*M, 2) via (1, N, 1, 2) op (B, 1, K*M, 2).
+        lo = (coords[None, :, None, :] - mu_all[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
+        hi = (coords[None, :, None, :] + self.pixel_size[None, None, None, :]
+              - mu_all[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
+        de = torch.erf(hi) - torch.erf(lo)                          # (B, N, K*M, 2)
+        coef = c_all * PI_HALF * scale_all[..., 0] * scale_all[..., 1] / (
             self.pixel_size[0] * self.pixel_size[1]
-        )                                                            # [K*M]
-        return (coef[None, :] * de[..., 0] * de[..., 1]).sum(dim=1)
+        )                                                            # (B, K*M)
+        return (coef[:, None, :] * de[..., 0] * de[..., 1]).sum(dim=-1)   # (B, N)
 
 
 class GaussianSplattingCompressor:
     def __init__(self, config: dict, input_shape: tuple[int, ...]):
+        # input_shape is the per-slice spatial shape (H, W).
         self.config = config.copy()
-        self.input_shape = input_shape
+        self.input_shape = tuple(input_shape)
         self.device = torch.device(
             config.get("device") or ("cuda" if torch.cuda.is_available() else "cpu")
         )
@@ -152,8 +178,11 @@ class GaussianSplattingCompressor:
             if b not in allowed:
                 raise ValueError(f"boundary entry {b!r} not in {allowed}")
         self.config["boundary"] = list(self.boundary)
-        self.coords = self._make_coords(input_shape)
+        self.coords = self._make_coords(self.input_shape)
         self._model: GaussianSplats2D = None
+        # Per-slice normalization parameters cached after compress().
+        self._scale: Tensor | None = None    # (B,)
+        self._min_val: Tensor | None = None  # (B,)
 
     def _make_coords(self, shape: tuple[int, ...]) -> Tensor:
         # get_coords returns each axis in [-1, 1); remap symmetry axes to [0, 1).
@@ -164,7 +193,6 @@ class GaussianSplattingCompressor:
         return coords
 
     def _pixel_size(self, shape: tuple[int, ...]) -> Tensor:
-        # Per-axis pixel width: 1/N on symmetry axes, 2/N elsewhere.
         steps = [(1.0 if m == "symmetry" else 2.0) / shape[ax]
                  for ax, m in enumerate(self.boundary)]
         return torch.tensor(steps, device=self.device, dtype=torch.float32)
@@ -172,7 +200,6 @@ class GaussianSplattingCompressor:
     def _build_model(self, coords: Tensor, values: Tensor) -> None:
         if self._model is not None:
             return
-
         model = GaussianSplats2D(
             n_gaussians=int(self.config["n_gaussians"]),
             coords=coords,
@@ -181,11 +208,8 @@ class GaussianSplattingCompressor:
             init_scale=float(self.config.get("init_scale", 0.2)),
             boundary=self.boundary,
         ).to(self.device)
-
-        # Check if os is Linux
         if self.config.get("compile", True):
             model = torch.compile(model, mode="reduce-overhead")
-
         self._model = model
 
     @property
@@ -194,15 +218,40 @@ class GaussianSplattingCompressor:
             raise RuntimeError("model() called before compress(); no fitted model in memory.")
         return self._model
 
-    def compress(self, X: Tensor, output_dir: pathlib.Path) -> tuple[dict, dict]:
-        min_val = X.min().item()
-        X_norm = (X - min_val).float()
-        scale = X_norm.abs().max().item()
-        X_norm = X_norm / scale
-        self.config["scale"] = scale
-        self.config["min_val"] = min_val
+    def compress(
+        self,
+        X: Tensor,
+        output_dirs: pathlib.Path | str | list,
+    ) -> tuple[list[dict] | dict, list[dict] | dict]:
+        """Fit B slices in parallel on a single fused forward/backward.
+        - X: (B, H, W) or (H, W). Each slice is normalized independently.
+        - output_dirs: a list of B paths (one per slice), or a single parent path
+          (in which case slice_<b>/ subdirs are created)."""
+        squeeze_out = False
+        if X.dim() == 2:
+            X = X[None]
+            squeeze_out = True
+        B = X.shape[0]
 
-        values = X_norm.reshape(-1).to(self.device)
+        if isinstance(output_dirs, (str, pathlib.Path)):
+            base = pathlib.Path(output_dirs)
+            output_dirs = [base / f"slice_{b:03d}" for b in range(B)]
+        else:
+            output_dirs = [pathlib.Path(d) for d in output_dirs]
+        if len(output_dirs) != B:
+            raise ValueError(f"got {len(output_dirs)} output_dirs for B={B} slices")
+
+        # Per-slice normalization to [0, 1] on a positive-shifted copy.
+        X_flat = X.reshape(B, -1).to(self.device)
+        min_val = X_flat.min(dim=-1).values                                  # (B,)
+        X_shift = X_flat - min_val[:, None]
+        scale = X_shift.abs().max(dim=-1).values.clamp(min=1e-12)            # (B,)
+        values = X_shift / scale[:, None]                                    # (B, N)
+        self._min_val = min_val
+        self._scale = scale
+        self.config["scale"] = scale.detach().cpu().tolist()
+        self.config["min_val"] = min_val.detach().cpu().tolist()
+
         self._build_model(self.coords, values)
 
         n_iters = int(self.config.get("n_iters", 2000))
@@ -230,33 +279,38 @@ class GaussianSplattingCompressor:
             prof.__enter__()
 
         log_metrics = bool(self.config.get("logging", False))
-        peak2 = float(X.abs().max().item()) ** 2
+        peak = X_flat.abs().max(dim=-1).values                               # (B,)
+        peak2 = (peak ** 2).detach().cpu().numpy()
+        scale_sq = (scale ** 2).detach()
+
         metrics_iters: list[int] = []
-        metrics_mse: list[float] = []
-        metrics_psnr: list[float] = []
+        per_iter_mse: list[list[float]] = [[] for _ in range(B)]
+        per_iter_psnr: list[list[float]] = [[] for _ in range(B)]
 
         if log_metrics:
             with torch.no_grad():
-                init_pred = self.model(self.coords).cpu().numpy().reshape(self.input_shape)
-            init_pred = init_pred * scale + min_val
-            X_img = X.cpu().numpy().reshape(self.input_shape)
-            os.makedirs(output_dir, exist_ok=True)
-            fig, axes = plt.subplots(1, 2, figsize=(8, 4))
-            vmin, vmax = float(X_img.min()), float(X_img.max())
-            axes[0].imshow(X_img, cmap="gray", vmin=vmin, vmax=vmax)
-            axes[0].set_title("Original")
-            axes[0].axis("off")
-            axes[1].imshow(init_pred, cmap="gray", vmin=vmin, vmax=vmax)
-            axes[1].set_title("Initial approximation")
-            axes[1].axis("off")
-            fig.tight_layout()
-            plt.savefig(output_dir / "initial_approximation.svg")
-            plt.close()
-
+                init_pred = self.model(self.coords)                          # (B, N)
+            init_pred_imgs = (
+                init_pred * scale[:, None] + min_val[:, None]
+            ).reshape(B, *self.input_shape).cpu().numpy()
+            X_imgs = X.cpu().numpy().reshape(B, *self.input_shape)
+            for b in range(B):
+                os.makedirs(output_dirs[b], exist_ok=True)
+                fig, axes = plt.subplots(1, 2, figsize=(8, 4))
+                vmin, vmax = float(X_imgs[b].min()), float(X_imgs[b].max())
+                axes[0].imshow(X_imgs[b], cmap="gray", vmin=vmin, vmax=vmax)
+                axes[0].set_title("Original")
+                axes[0].axis("off")
+                axes[1].imshow(init_pred_imgs[b], cmap="gray", vmin=vmin, vmax=vmax)
+                axes[1].set_title("Initial approximation")
+                axes[1].axis("off")
+                fig.tight_layout()
+                plt.savefig(output_dirs[b] / "initial_approximation.svg")
+                plt.close()
 
         print(
-            f"Optimizing {self.config['n_gaussians']} 2D gaussian splats "
-            f"on {values.numel()} points for {n_iters} iters "
+            f"Optimizing {self.config['n_gaussians']} 2D gaussian splats × {B} slices "
+            f"on {values.shape[-1]} points/slice for {n_iters} iters "
             f"(device={self.device}, amp_dtype={amp_dtype})..."
         )
         t0 = time.perf_counter()
@@ -264,88 +318,108 @@ class GaussianSplattingCompressor:
         for it in pbar:
             optim.zero_grad(set_to_none=True)
             with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                pred = self.model(self.coords)
-                mse_norm = ((pred - values) ** 2).mean()
-                loss = mse_norm + 0.001 * self.model.c.abs().mean()
+                pred = self.model(self.coords)                                # (B, N)
+                mse_per_slice = ((pred - values) ** 2).mean(dim=-1)            # (B,)
+                # Sum across slices — params are independent per slice, so each
+                # slice's gradient comes from its own term.
+                loss = mse_per_slice.sum() + 0.001 * self.model.c.abs().mean()
             loss.backward()
             optim.step()
             if profile:
                 prof.step()
             if log_metrics and (it + 1) % log_every == 0:
-                mse_it = float(mse_norm.detach().item()) * (scale ** 2)
-                psnr_it = 10 * log10(peak2 / mse_it) if mse_it > 0 else float("inf")
+                with torch.no_grad():
+                    mse_real = (mse_per_slice.detach() * scale_sq).cpu().tolist()
                 metrics_iters.append(it + 1)
-                metrics_mse.append(mse_it)
-                metrics_psnr.append(psnr_it)
+                for b, mse_b in enumerate(mse_real):
+                    per_iter_mse[b].append(mse_b)
+                    psnr_b = (10 * log10(peak2[b] / mse_b)) if mse_b > 0 else float("inf")
+                    per_iter_psnr[b].append(psnr_b)
         t_fit = time.perf_counter() - t0
         if profile:
             prof.__exit__(None, None, None)
-        print(f"Optimization took {t_fit:.1f}s  (final loss={loss.item():.6e})")
+        print(f"Optimization took {t_fit:.1f}s  (final total loss={loss.item():.6e})")
 
+        # Per-slice final metrics on the original (unnormalized) scale.
         with torch.no_grad():
-            X_hat_norm = self.model(self.coords).cpu().numpy()
-        X_hat = X_hat_norm * scale + min_val
-        X_np = X.cpu().numpy().ravel()
-        mse = float(np.mean((X_np - X_hat) ** 2))
-        max_val = float(np.abs(X_np).max())
-        psnr = 10 * log10(max_val ** 2 / mse) if mse > 0 else float("inf")
-        eval_metrics = {"mse": mse, "psnr": psnr, "time": t_fit}
-        train_metrics = {
-            "loss": loss.item(),
-            "time": t_fit,
-        }
+            X_hat_norm = self.model(self.coords)                              # (B, N)
+        X_hat = X_hat_norm * scale[:, None] + min_val[:, None]                # (B, N)
+        mse_final = ((X_hat - X_flat) ** 2).mean(dim=-1).detach().cpu().numpy()  # (B,)
 
-        os.makedirs(output_dir, exist_ok=True)
+        eval_metrics_list: list[dict] = []
+        train_metrics_list: list[dict] = []
+        moments = self.compute_moments(X)
+        for b in range(B):
+            mse_b = float(mse_final[b])
+            psnr_b = (10 * log10(peak2[b] / mse_b)) if mse_b > 0 else float("inf")
+            eval_metrics_list.append({
+                "mse": mse_b,
+                "psnr": psnr_b,
+                "time": t_fit,
+                "M0_error": float(abs(moments["base"]["M0"][b] - moments["reconstructed"]["M0"][b])),
+                "M0_error_gauss": float(abs(moments["base"]["M0"][b] - moments["gaussian"]["M0"][b])),
+                "M1_error": float(abs(moments["base"]["M1_axis0"][b] - moments["reconstructed"]["M1_axis0"][b])),
+                "M1_error_gauss": float(abs(moments["base"]["M1_axis0"][b] - moments["gaussian"]["M1_axis0"][b])),
+            })
+            train_metrics_list.append({"loss": float(loss.item()), "time": t_fit})
 
+        # Per-slice training-curve plots / npz dumps.
         if log_metrics and metrics_iters:
-            fig, ax = plt.subplots()
-            ax.set_xlabel("Iteration")
-            ax.set_ylabel("PSNR (dB)", color="tab:red")
-            ax.plot(metrics_iters, metrics_psnr, color="tab:red", label="PSNR")
-            ax.tick_params(axis="y", labelcolor="tab:red")
-            plt.title("Training PSNR")
-            fig.tight_layout()
-            plt.savefig(output_dir / "training_metrics.svg")
-            plt.close()
-            np.savez(
-                output_dir / "training_metrics.npz",
-                iters=np.array(metrics_iters),
-                mse=np.array(metrics_mse),
-                psnr=np.array(metrics_psnr),
-            )
+            for b in range(B):
+                os.makedirs(output_dirs[b], exist_ok=True)
+                fig, ax = plt.subplots()
+                ax.set_xlabel("Iteration")
+                ax.set_ylabel("PSNR (dB)", color="tab:red")
+                ax.plot(metrics_iters, per_iter_psnr[b], color="tab:red", label="PSNR")
+                ax.tick_params(axis="y", labelcolor="tab:red")
+                plt.title("Training PSNR")
+                fig.tight_layout()
+                plt.savefig(output_dirs[b] / "training_metrics.svg")
+                plt.close()
+                np.savez(
+                    output_dirs[b] / "training_metrics.npz",
+                    iters=np.array(metrics_iters),
+                    mse=np.array(per_iter_mse[b]),
+                    psnr=np.array(per_iter_psnr[b]),
+                )
 
-        m = self.compute_moments(X)
-        print(
-            f"Moments (normalized space):\n"
-            f"  M0       base={m['base']['M0']:.6e}  rec={m['reconstructed']['M0']:.6e}  gauss={m['gaussian']['M0']:.6e}\n"
-            f"  M1 ax0   base={m['base']['M1_axis0']:.6e}  rec={m['reconstructed']['M1_axis0']:.6e}  gauss={m['gaussian']['M1_axis0']:.6e}\n"
-            f"  M1 ax1   base={m['base']['M1_axis1']:.6e}  rec={m['reconstructed']['M1_axis1']:.6e}  gauss={m['gaussian']['M1_axis1']:.6e}"
-        )
-
-        weights = compute_gaussian_weights(
+        # Vectorized per-slice weights (B, K).
+        weights_all = compute_gaussian_weights(
             self.coords, self.model.mu, self.model.scale, self.model.c,
             self.boundary, self.model.pixel_size,
-        )
-        weights = weights.detach().cpu().numpy()
+        ).detach().cpu().numpy()
 
-        with torch.no_grad():
-            idx_weights = np.argsort(weights)
-            X_np = X.cpu().numpy()
-            peak2 = np.abs(X_np).max() ** 2
-            X_rec = self.model(self.coords).detach().cpu().numpy().reshape(self.input_shape) * self.config["scale"] + self.config["min_val"]
-            psnr_rec = [10 * log10(peak2 / np.mean((X_rec - X_np) ** 2))]
-            for idx_weight in idx_weights:
-                x = rasterize_gaussian(
-                    self.coords,
-                    self.model.mu[idx_weight],
-                    self.model.scale[idx_weight],
-                    self.model.c[idx_weight],
-                    self.boundary,
-                    self.model.pixel_size,
+        mu_np = self.model.mu.detach().cpu().numpy()         # (B, K, 2)
+        scale_np = self.model.scale.detach().cpu().numpy()   # (B, K, 2)
+        c_np = self.model.c.detach().cpu().numpy()           # (B, K)
+        X_hat_full = X_hat.reshape(B, *self.input_shape).detach().cpu().numpy()
+
+        if self.config.get("save_slice_info", False):
+            for b in range(B):
+                self._save_slice_analysis(
+                    X_slice=X[b].detach().cpu().numpy(),
+                    X_rec_init=X_hat_full[b].copy(),
+                    output_dir=output_dirs[b],
+                    weights=weights_all[b],
+                    mu_np=mu_np[b], scale_np=scale_np[b], c_np=c_np[b],
+                    scale_b=float(scale[b].item()),
                 )
-                X_rec -= x.cpu().numpy().reshape(self.input_shape) * self.config["scale"]
-                mse_rec = np.mean((X_rec - X_np) ** 2)
-                psnr_rec.append(10 * log10(peak2 / mse_rec))
+                slice_cfg = {**self.config,
+                            "scale": float(scale[b].item()),
+                            "min_val": float(min_val[b].item())}
+                yaml.dump(slice_cfg, open(output_dirs[b] / "config.yaml", "w"))
+
+        if squeeze_out:
+            return train_metrics_list[0], eval_metrics_list[0]
+        return train_metrics_list, eval_metrics_list
+
+    @torch.no_grad()
+    def _save_slice_analysis(
+        self, X_slice, X_rec_init, output_dir, weights, mu_np, scale_np, c_np, scale_b,
+    ):
+        """Per-slice post-fit dumps: weight histogram, partial-reconstruction PSNR,
+        per-gaussian ellipse overlays, gaussians.npz."""
+        os.makedirs(output_dir, exist_ok=True)
 
         plt.figure()
         bins = np.logspace(np.log10(weights.min()), np.log10(weights.max()), 20)
@@ -358,8 +432,24 @@ class GaussianSplattingCompressor:
         plt.savefig(output_dir / "gaussian_weights_histogram.svg")
         plt.close()
 
+        idx_weights = np.argsort(weights)
+        peak2 = float(np.abs(X_slice).max() ** 2)
+        X_rec = X_rec_init  # already in original (unnormalized) units
+        psnr_rec = [10 * log10(peak2 / np.mean((X_rec - X_slice) ** 2))]
+        mu_t = torch.tensor(mu_np, device=self.device)
+        scale_t = torch.tensor(scale_np, device=self.device)
+        c_t = torch.tensor(c_np, device=self.device)
+        for k in idx_weights:
+            x_k = rasterize_gaussian(
+                self.coords, mu_t[k], scale_t[k], c_t[k],
+                self.boundary, self.model.pixel_size,
+            )
+            X_rec = X_rec - x_k.cpu().numpy().reshape(self.input_shape) * scale_b
+            mse_rec = float(np.mean((X_rec - X_slice) ** 2))
+            psnr_rec.append(10 * log10(peak2 / mse_rec) if mse_rec > 0 else float("inf"))
+
         plt.figure()
-        plt.plot(np.arange(len(psnr_rec)-1, -1, -1), psnr_rec)
+        plt.plot(np.arange(len(psnr_rec) - 1, -1, -1), psnr_rec)
         plt.xlabel("Number of top-weighted gaussians included")
         plt.ylabel("PSNR of partial reconstruction (dB)")
         plt.title("PSNR of partial reconstructions vs number of gaussians")
@@ -370,89 +460,85 @@ class GaussianSplattingCompressor:
 
         gaussians_dir = output_dir / "gaussians_individual"
         os.makedirs(gaussians_dir, exist_ok=True)
-        X_img = X.cpu().numpy().reshape(self.input_shape)
+        X_img = X_slice.reshape(self.input_shape)
         H, W = self.input_shape
-        mu_np = self.model.mu.detach().cpu().numpy()
-        scale_np = self.model.scale.detach().cpu().numpy()
 
-        def coord_to_pixel(v: float, size: int, mode: str) -> float:
-            # symmetry: coord in [0, 1] -> pixel in [0, size]
-            # else:     coord in [-1, 1] -> pixel in [0, size]
+        def coord_to_pixel(v, size, mode):
             return v * size if mode == "symmetry" else (v + 1.0) * size / 2.0
 
-        def scale_to_pixel(v: float, size: int, mode: str) -> float:
-            # gaussian "scale" is half-width in coord units; convert to pixels
+        def scale_to_pixel(v, size, mode):
             return v * size if mode == "symmetry" else v * size / 2.0
 
-        for idx_weight in idx_weights:
-            idx_weight = int(idx_weight)
-            mu = mu_np[idx_weight]
-            s = scale_np[idx_weight]
-            cy = coord_to_pixel(mu[0], H, self.boundary[0])
-            cx = coord_to_pixel(mu[1], W, self.boundary[1])
-            _, ax = plt.subplots()
-            ax.imshow(X_img, cmap="gray")
-            ax.add_patch(
-                Ellipse(
-                    (cx, cy),
-                    width=2 * scale_to_pixel(s[1], W, self.boundary[1]),
-                    height=2 * scale_to_pixel(s[0], H, self.boundary[0]),
-                    edgecolor="red",
-                    facecolor="none",
-                    linewidth=1.5,
+        if self.config.get("logging", False):
+            for idx_weight in idx_weights:
+                idx_weight = int(idx_weight)
+                mu = mu_np[idx_weight]
+                s = scale_np[idx_weight]
+                cy = coord_to_pixel(mu[0], H, self.boundary[0])
+                cx = coord_to_pixel(mu[1], W, self.boundary[1])
+                _, ax = plt.subplots()
+                ax.imshow(X_img, cmap="gray")
+                ax.add_patch(
+                    Ellipse(
+                        (cx, cy),
+                        width=2 * scale_to_pixel(s[1], W, self.boundary[1]),
+                        height=2 * scale_to_pixel(s[0], H, self.boundary[0]),
+                        edgecolor="red", facecolor="none", linewidth=1.5,
+                    )
                 )
-            )
-            ax.set_title(
-                f"weight idx={idx_weight}, scale=({s[0]:.4f}, {s[1]:.4f}) \n mu=({mu[0]:.4f}, {mu[1]:.4f}) c={self.model.c[idx_weight].item():.4f}"
-            )
-            plt.tight_layout()
-            plt.savefig(gaussians_dir / f"gaussian_{idx_weight:04d}.png")
-            plt.close()
+                ax.set_title(
+                    f"weight idx={idx_weight}, scale=({s[0]:.4f}, {s[1]:.4f}) \n "
+                    f"mu=({mu[0]:.4f}, {mu[1]:.4f}) c={c_np[idx_weight]:.4f}"
+                )
+                plt.tight_layout()
+                plt.savefig(gaussians_dir / f"gaussian_{idx_weight:04d}.png")
+                plt.close()
 
         np.savez_compressed(
             output_dir / "gaussians.npz",
-            mu=self.model.mu.detach().cpu().numpy(),
-            scale=self.model.scale.detach().cpu().numpy(),
-            c=self.model.c.detach().cpu().numpy(),
+            mu=mu_np, scale=scale_np, c=c_np,
         )
-        yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
-
-        return train_metrics, eval_metrics
 
     def compute_moments(self, X: Tensor) -> dict:
-        """Order-0 (∫ f) and order-1 (∫ coord · f) moments of the field, in
-        normalized space, evaluated three ways:
-          - midpoint sum on the base tensor (weight = pixel center);
-          - midpoint sum on the reconstructed tensor;
-          - closed-form ∫_domain over all boundary images of each gaussian.
-        """
-        X_norm = (X.reshape(-1).to(self.device) - self.config["min_val"]) / self.config["scale"]
+        """Batched moments. X may be (B, H, W) or (H, W); each base/reconstructed/
+        gaussian field is a list of length B."""
+        if X.dim() == 2:
+            X = X[None]
+        B = X.shape[0]
+        scale = self._scale if self._scale is not None else torch.tensor(
+            [self.config["scale"]] * B if not isinstance(self.config["scale"], list) else self.config["scale"],
+            device=self.device, dtype=torch.float32,
+        )
+        min_val = self._min_val if self._min_val is not None else torch.tensor(
+            [self.config["min_val"]] * B if not isinstance(self.config["min_val"], list) else self.config["min_val"],
+            device=self.device, dtype=torch.float32,
+        )
+        X_norm = (X.reshape(B, -1).to(self.device) - min_val[:, None]) / scale[:, None]   # (B, N)
 
-        pixel_size = self._pixel_size(self.input_shape)         # [2]
+        pixel_size = self._pixel_size(self.input_shape)
         pixel_area = (pixel_size[0] * pixel_size[1]).item()
-        pixel_center = self.coords + 0.5 * pixel_size[None, :]  # [N, 2]
+        pixel_center = self.coords + 0.5 * pixel_size[None, :]                            # (N, 2)
 
         def discrete(values: Tensor) -> dict:
-            m0 = (values.sum() * pixel_area).item()
-            m1 = (pixel_center * values[:, None]).sum(dim=0) * pixel_area  # [2]
-            return {"M0": m0, "M1_axis0": m1[0].item(), "M1_axis1": m1[1].item()}
+            m0 = (values.sum(dim=-1) * pixel_area).tolist()                                # length-B
+            m1 = (pixel_center[None, :, :] * values[:, :, None]).sum(dim=1) * pixel_area   # (B, 2)
+            return {"M0": m0, "M1_axis0": m1[:, 0].tolist(), "M1_axis1": m1[:, 1].tolist()}
 
         base = discrete(X_norm)
         with torch.no_grad():
-            X_hat_norm = self.model(self.coords)
+            X_hat_norm = self.model(self.coords)                                           # (B, N)
         reconstructed = discrete(X_hat_norm)
 
-        # Domain extent per axis (matches the coord remap done in _make_coords).
         a_y, b_y = (0.0, 1.0) if self.boundary[0] == "symmetry" else (-1.0, 1.0)
         a_x, b_x = (0.0, 1.0) if self.boundary[1] == "symmetry" else (-1.0, 1.0)
 
         images = gaussian_image_positions(self.model.mu.detach(), self.boundary)
-        mu_all = torch.cat(images, dim=0)                                # [K*M, 2]
-        c_all = self.model.c.detach().repeat(len(images))                # [K*M]
-        scale_all = self.model.scale.detach().repeat(len(images), 1)     # [K*M, 2]
+        M = len(images)
+        mu_all = torch.cat(images, dim=1)                                                  # (B, K*M, 2)
+        c_all = self.model.c.detach().repeat(1, M)                                         # (B, K*M)
+        scale_all = self.model.scale.detach().repeat(1, M, 1)                              # (B, K*M, 2)
 
         def axis_int(mu: Tensor, sigma: Tensor, a: float, b: float) -> tuple[Tensor, Tensor]:
-            # Returns (∫_a^b g, ∫_a^b y·g) for g(y) = exp(-0.5·((y-μ)/σ)²).
             za = (a - mu) / (sigma * SQRT2)
             zb = (b - mu) / (sigma * SQRT2)
             int_g = sigma * SQRT_PI_HALF * (torch.erf(zb) - torch.erf(za))
@@ -461,22 +547,25 @@ class GaussianSplattingCompressor:
             int_yg = sigma * sigma * (exp_a - exp_b) + mu * int_g
             return int_g, int_yg
 
-        Iy, IyY = axis_int(mu_all[:, 0], scale_all[:, 0], a_y, b_y)
-        Ix, IxX = axis_int(mu_all[:, 1], scale_all[:, 1], a_x, b_x)
+        Iy, IyY = axis_int(mu_all[..., 0], scale_all[..., 0], a_y, b_y)   # (B, K*M)
+        Ix, IxX = axis_int(mu_all[..., 1], scale_all[..., 1], a_x, b_x)   # (B, K*M)
 
         gaussian = {
-            "M0":       (c_all * Iy  * Ix ).sum().item(),
-            "M1_axis0": (c_all * IyY * Ix ).sum().item(),
-            "M1_axis1": (c_all * Iy  * IxX).sum().item(),
+            "M0":       (c_all * Iy  * Ix ).sum(dim=-1).tolist(),
+            "M1_axis0": (c_all * IyY * Ix ).sum(dim=-1).tolist(),
+            "M1_axis1": (c_all * Iy  * IxX).sum(dim=-1).tolist(),
         }
-
         return {"base": base, "reconstructed": reconstructed, "gaussian": gaussian}
 
     def reconstruct(self, shape: tuple[int, ...]) -> Tensor:
+        """Returns (B, H, W) where B is the batch the model was fit on."""
         if self._model is None:
             raise RuntimeError("reconstruct() called before compress(); no fitted model in memory.")
-        coords = self._make_coords(shape)
+        spatial = tuple(shape) if len(shape) == 2 else tuple(shape[1:])
+        coords = self._make_coords(spatial)
         with torch.no_grad():
-            X_hat = self._model(coords)
-        X_hat = X_hat * self.config["scale"] + self.config["min_val"]
-        return X_hat.reshape(shape).cpu()
+            X_hat = self._model(coords)                                                    # (B, N)
+        scale = self._scale.to(X_hat)
+        min_val = self._min_val.to(X_hat)
+        X_hat = X_hat * scale[:, None] + min_val[:, None]
+        return X_hat.reshape(X_hat.shape[0], *spatial).cpu()

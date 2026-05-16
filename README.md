@@ -19,3 +19,8 @@ Install tinycudann (for HashGrid encoding):
 ```bash
 pip install --no-build-isolation git+https://github.com/NVlabs/tiny-cuda-nn/#subdirectory=bindings/torch
 ```
+
+On windows, to compile (with torch.compile), install triton-windows:
+```bash
+pip install -U "triton-windows<3.8"
+```

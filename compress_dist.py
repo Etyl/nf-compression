@@ -15,7 +15,7 @@ PHI = 0
 # Spatial index for the fixed y dimension (None → center of grid)
 Y_IDX = None
 # Number of successive x slices to compress, centered around the middle of the x grid
-N_X_SLICES = 10
+N_X_SLICES = 128
 
 
 def main(output: str | None, device: str):
@@ -40,32 +40,37 @@ def main(output: str | None, device: str):
     center = X_5d.shape[2] // 2
     x_start = center - N_X_SLICES // 2
     x_indices = list(range(x_start, x_start + N_X_SLICES))
-    print(f"Compressing {N_X_SLICES} slices at x_idx={x_indices}, y_idx={y_idx}")
+    print(f"Compressing {N_X_SLICES} slices")
 
     config = yaml.safe_load(open(config_dir / "gaussian_2d.yml"))
     config["device"] = device
 
-    X_2d = X_5d[:, :, x_start, y_idx]   # (N_vpar, N_mu)
-    compressor = GaussianSplattingCompressor(config, X_2d.shape)
+    # Stack all x slices into a single (B, N_vpar, N_mu) batch and fit in one fused pass.
+    X_batch = torch.stack([X_5d[:, :, x_idx, y_idx] for x_idx in x_indices], dim=0)
+    spatial_shape = tuple(X_batch.shape[1:])
+    print(f"\n=== Fitting {N_X_SLICES} slices in parallel, batch shape={tuple(X_batch.shape)} ===")
+
+    slice_dirs = [output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}" for x_idx in x_indices]
+    splat_dirs = [d / "splats" for d in slice_dirs]
+
+    compressor = GaussianSplattingCompressor(config, spatial_shape)
+    _, eval_metrics_list = compressor.compress(X_batch, splat_dirs)
+    X_hat_batch = compressor.reconstruct(spatial_shape)   # (B, N_vpar, N_mu)
 
     all_metrics = {}
-    for x_idx in x_indices:
-        X_2d = X_5d[:, :, x_idx, y_idx]   # (N_vpar, N_mu)
-        print(f"\n=== Slice x_idx={x_idx}, y_idx={y_idx}, shape={tuple(X_2d.shape)} ===")
-
-        curr_output = output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}"
-        os.makedirs(curr_output, exist_ok=True)
-
-        _, eval_metrics = compressor.compress(X_2d, curr_output / "splats")
-        print(f"Splatting compression: {eval_metrics['mse']:.6f} MSE, {eval_metrics['psnr']:.2f} PSNR")
-
-        # After first compression, reduce epochs
-        compressor.config["n_iters"] = 1000
-
-        json.dump(eval_metrics, open(curr_output / "eval_metrics.json", "w"), indent=4)
+    for b, x_idx in enumerate(x_indices):
+        curr_output = slice_dirs[b]
+        eval_metrics = eval_metrics_list[b]
         all_metrics[f"x{x_idx}_y{y_idx}"] = eval_metrics
 
-        X_hat = compressor.reconstruct(X_2d.shape)
+        if not config.get("save_slice_info", False):
+            continue
+
+        os.makedirs(curr_output, exist_ok=True)
+        json.dump(eval_metrics, open(curr_output / "eval_metrics.json", "w"), indent=4)
+
+        X_2d = X_batch[b]
+        X_hat = X_hat_batch[b]
 
         _, axes = plt.subplots(1, 2, figsize=(10, 4))
         im0 = axes[0].imshow(X_2d.cpu().numpy(), aspect="auto")
@@ -83,7 +88,6 @@ def main(output: str | None, device: str):
         plt.tight_layout()
         plt.savefig(curr_output / "reconstruction.png", dpi=150)
         plt.close()
-        print(f"Results saved to {curr_output}")
 
     json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)
     print(f"\nAll {N_X_SLICES} slices done. Aggregate metrics in {output / 'all_eval_metrics.json'}")
