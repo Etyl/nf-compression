@@ -279,6 +279,14 @@ class GaussianSplattingCompressor:
                 psnr=np.array(metrics_psnr),
             )
 
+        m = self.compute_moments(X)
+        print(
+            f"Moments (normalized space):\n"
+            f"  M0       base={m['base']['M0']:.6e}  rec={m['reconstructed']['M0']:.6e}  gauss={m['gaussian']['M0']:.6e}\n"
+            f"  M1 ax0   base={m['base']['M1_axis0']:.6e}  rec={m['reconstructed']['M1_axis0']:.6e}  gauss={m['gaussian']['M1_axis0']:.6e}\n"
+            f"  M1 ax1   base={m['base']['M1_axis1']:.6e}  rec={m['reconstructed']['M1_axis1']:.6e}  gauss={m['gaussian']['M1_axis1']:.6e}"
+        )
+
         weights = compute_gaussian_weights(
             self.coords, self.model.mu, self.model.scale, self.model.c, self.boundary
         )
@@ -373,6 +381,49 @@ class GaussianSplattingCompressor:
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
         return train_metrics, eval_metrics
+
+    def compute_moments(self, X: Tensor) -> dict:
+        """Order-0 (mass) and order-1 (∫ coord · f) moments of the field, in
+        normalized space, evaluated three ways:
+          - discrete sum on the base tensor;
+          - discrete sum on the reconstructed tensor;
+          - analytical closed form from the fitted gaussian parameters.
+
+        Discrete moments are weighted by pixel area so they match the
+        continuous integrals. The analytical form uses ∫_R² f = c·2π·sx·sy
+        per gaussian (originals only); boundary images are not included
+        because for "symmetry"/"periodicity" the original + its images
+        integrate over the coord domain to the original's R² mass.
+        """
+        X_norm = (X.reshape(-1).to(self.device) - self.config["min_val"]) / self.config["scale"]
+
+        H, W = self.input_shape
+        step_y = (1.0 if self.boundary[0] == "symmetry" else 2.0) / H
+        step_x = (1.0 if self.boundary[1] == "symmetry" else 2.0) / W
+        pixel_area = step_y * step_x
+
+        def discrete(values: Tensor) -> dict:
+            m0 = (values.sum() * pixel_area).item()
+            m1 = (self.coords * values[:, None]).sum(dim=0) * pixel_area  # [2]
+            return {"M0": m0, "M1_axis0": m1[0].item(), "M1_axis1": m1[1].item()}
+
+        base = discrete(X_norm)
+        with torch.no_grad():
+            X_hat_norm = self.model(self.coords)
+        reconstructed = discrete(X_hat_norm)
+
+        mu = self.model.mu.detach()
+        scale = self.model.scale.detach()
+        c = self.model.c.detach()
+        mass = c * 2.0 * np.pi * scale[:, 0] * scale[:, 1]  # [K]
+        m1_g = (mass[:, None] * mu).sum(dim=0)
+        gaussian = {
+            "M0": mass.sum().item(),
+            "M1_axis0": m1_g[0].item(),
+            "M1_axis1": m1_g[1].item(),
+        }
+
+        return {"base": base, "reconstructed": reconstructed, "gaussian": gaussian}
 
     def reconstruct(self, shape: tuple[int, ...]) -> Tensor:
         if self._model is None:
