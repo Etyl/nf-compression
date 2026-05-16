@@ -183,7 +183,7 @@ class GaussianSplattingCompressor:
         ).to(self.device)
 
         # Check if os is Linux
-        if os.name == "posix":
+        if self.config.get("compile", True):
             model = torch.compile(model, mode="reduce-overhead")
 
         self._model = model
