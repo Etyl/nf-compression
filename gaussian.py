@@ -17,7 +17,6 @@ from modules.utils import get_coords
 
 
 SQRT2 = float(np.sqrt(2.0))
-PI_HALF = float(np.pi / 2.0)
 SQRT_PI_HALF = float(np.sqrt(np.pi / 2.0))
 
 
@@ -54,23 +53,14 @@ def gaussian_image_positions(mu: Tensor, boundary: tuple) -> list:
 def rasterize_gaussian(
     coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
     boundary: tuple = ("none", "none"),
-    pixel_size: Tensor | None = None,
 ) -> Tensor:
     """Per-gaussian rasterizer. mu (2,), scale (2,), c scalar; returns (N,).
     Kept scalar (used by the post-fit per-gaussian peel-off analysis)."""
     total = torch.zeros(coords.shape[0], device=coords.device, dtype=coords.dtype)
     for mu_img in gaussian_image_positions(mu, boundary):
-        if pixel_size is None:
-            diff = (coords - mu_img[None, :]) / scale[None, :]
-            maha = (diff * diff).sum(-1)
-            total = total + c * torch.exp(-0.5 * maha)
-        else:
-            sigma_sqrt2 = scale * SQRT2
-            lo = (coords - mu_img[None, :]) / sigma_sqrt2[None, :]
-            hi = (coords + pixel_size[None, :] - mu_img[None, :]) / sigma_sqrt2[None, :]
-            de = torch.erf(hi) - torch.erf(lo)
-            coef = c * PI_HALF * scale[0] * scale[1] / (pixel_size[0] * pixel_size[1])
-            total = total + coef * de[:, 0] * de[:, 1]
+        diff = (coords - mu_img[None, :]) / scale[None, :]
+        maha = (diff * diff).sum(-1)
+        total = total + c * torch.exp(-0.5 * maha)
     return total
 
 
@@ -78,7 +68,6 @@ def rasterize_gaussian(
 def compute_gaussian_weights(
     coords: Tensor, mu: Tensor, scale: Tensor, c: Tensor,
     boundary: tuple = ("none", "none"),
-    pixel_size: Tensor | None = None,
 ) -> Tensor:
     """Vectorized over (B, K). weight[b, k] = ∑_pixels |g_{b,k}(pixel)|, where
     g_{b,k} folds in all boundary images of gaussian k of slice b.
@@ -89,20 +78,11 @@ def compute_gaussian_weights(
     if not batched:
         mu, scale, c = mu[None], scale[None], c[None]
     B, K = c.shape
-    sigma_sqrt2 = scale * SQRT2  # (B, K, 2)
     field = torch.zeros(B, coords.shape[0], K, device=coords.device, dtype=coords.dtype)
     for mu_img in gaussian_image_positions(mu, boundary):
-        if pixel_size is None:
-            diff = (coords[None, :, None, :] - mu_img[:, None, :, :]) / scale[:, None, :, :]
-            maha = (diff * diff).sum(-1)                                                   # (B, N, K)
-            field = field + c[:, None, :] * torch.exp(-0.5 * maha)
-        else:
-            lo = (coords[None, :, None, :] - mu_img[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
-            hi = (coords[None, :, None, :] + pixel_size[None, None, None, :]
-                  - mu_img[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
-            de = torch.erf(hi) - torch.erf(lo)                                              # (B, N, K, 2)
-            coef = c * PI_HALF * scale[..., 0] * scale[..., 1] / (pixel_size[0] * pixel_size[1])  # (B, K)
-            field = field + coef[:, None, :] * de[..., 0] * de[..., 1]
+        diff = (coords[None, :, None, :] - mu_img[:, None, :, :]) / scale[:, None, :, :]
+        maha = (diff * diff).sum(-1)                                                       # (B, N, K)
+        field = field + c[:, None, :] * torch.exp(-0.5 * maha)
     weights = field.abs().sum(dim=1)  # (B, K)
     return weights if batched else weights[0]
 
@@ -117,7 +97,6 @@ class GaussianSplats2D(nn.Module):
         n_gaussians: int,
         coords: Tensor,
         values: Tensor,
-        pixel_size: Tensor,
         init_scale: float = 0.2,
         boundary: tuple = ("none", "none"),
     ):
@@ -137,10 +116,9 @@ class GaussianSplats2D(nn.Module):
         self.scale = nn.Parameter(torch.full((B, K, 2), float(init_scale), device=device))
         self.c = nn.Parameter(torch.gather(values, 1, idx).clone())                    # (B, K)
         self.boundary = tuple(boundary)
-        self.register_buffer("pixel_size", pixel_size.to(device))
 
     def forward(self, coords: Tensor) -> Tensor:
-        """coords: (N, 2) shared across batch -> (B, N) pixel-averaged field."""
+        """coords: (N, 2) shared across batch -> (B, N) field at pixel centers."""
         images = gaussian_image_positions(self.mu, self.boundary)   # list of (B, K, 2)
         M = len(images)
         if M == 1:
@@ -149,16 +127,10 @@ class GaussianSplats2D(nn.Module):
             mu_all = torch.cat(images, dim=1)                       # (B, K*M, 2)
             c_all = self.c.repeat(1, M)                             # (B, K*M)
             scale_all = self.scale.repeat(1, M, 1)                  # (B, K*M, 2)
-        sigma_sqrt2 = scale_all * SQRT2                             # (B, K*M, 2)
         # Broadcast to (B, N, K*M, 2) via (1, N, 1, 2) op (B, 1, K*M, 2).
-        lo = (coords[None, :, None, :] - mu_all[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
-        hi = (coords[None, :, None, :] + self.pixel_size[None, None, None, :]
-              - mu_all[:, None, :, :]) / sigma_sqrt2[:, None, :, :]
-        de = torch.erf(hi) - torch.erf(lo)                          # (B, N, K*M, 2)
-        coef = c_all * PI_HALF * scale_all[..., 0] * scale_all[..., 1] / (
-            self.pixel_size[0] * self.pixel_size[1]
-        )                                                            # (B, K*M)
-        return (coef[:, None, :] * de[..., 0] * de[..., 1]).sum(dim=-1)   # (B, N)
+        diff = (coords[None, :, None, :] - mu_all[:, None, :, :]) / scale_all[:, None, :, :]
+        maha = (diff * diff).sum(-1)                                # (B, N, K*M)
+        return (c_all[:, None, :] * torch.exp(-0.5 * maha)).sum(dim=-1)   # (B, N)
 
 
 class GaussianSplattingCompressor:
@@ -204,7 +176,6 @@ class GaussianSplattingCompressor:
             n_gaussians=int(self.config["n_gaussians"]),
             coords=coords,
             values=values,
-            pixel_size=self._pixel_size(self.input_shape),
             init_scale=float(self.config.get("init_scale", 0.2)),
             boundary=self.boundary,
         ).to(self.device)
@@ -389,7 +360,7 @@ class GaussianSplattingCompressor:
         # Vectorized per-slice weights (B, K).
         weights_all = compute_gaussian_weights(
             self.coords, self.model.mu, self.model.scale, self.model.c,
-            self.boundary, self.model.pixel_size,
+            self.boundary,
         ).detach().cpu().numpy()
 
         mu_np = self.model.mu.detach().cpu().numpy()         # (B, K, 2)
@@ -445,7 +416,7 @@ class GaussianSplattingCompressor:
         for k in idx_weights:
             x_k = rasterize_gaussian(
                 self.coords, mu_t[k], scale_t[k], c_t[k],
-                self.boundary, self.model.pixel_size,
+                self.boundary,
             )
             X_rec = X_rec - x_k.cpu().numpy().reshape(self.input_shape) * scale_b
             mse_rec = float(np.mean((X_rec - X_slice) ** 2))
