@@ -106,6 +106,37 @@ def main(output: str | None, device: str):
 
 
     json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)
+
+    metrics_list = list(all_metrics.values())
+    mse_arr = np.array([m["mse"] for m in metrics_list], dtype=np.float64)
+    psnr_arr = np.array([m["psnr"] for m in metrics_list], dtype=np.float64)
+    # Recover per-slice peak^2 from (mse, psnr) since it isn't stored directly.
+    peak2_per_slice = 10.0 ** (psnr_arr / 10.0) * mse_arr
+    global_mse = float(mse_arr.mean())
+    global_peak2 = float(peak2_per_slice.max())
+    global_psnr = float(10.0 * np.log10(global_peak2 / global_mse)) if global_mse > 0 else float("inf")
+
+    def _moment_psnr(base_key: str, rec_key: str) -> tuple[float, float]:
+        base = np.array([m[base_key] for m in metrics_list], dtype=np.float64)
+        rec = np.array([m[rec_key] for m in metrics_list], dtype=np.float64)
+        mse = float(np.mean((rec - base) ** 2))
+        peak2 = float(np.abs(base).max() ** 2)
+        psnr = float(10.0 * np.log10(peak2 / mse)) if mse > 0 else float("inf")
+        return mse, psnr
+
+    m0_mse, m0_psnr = _moment_psnr("M0_base", "M0_reconstructed")
+    m1_mse, m1_psnr = _moment_psnr("M1_base", "M1_reconstructed")
+
+    global_metrics = {
+        "mse": global_mse, "psnr": global_psnr,
+        "M0_mse": m0_mse, "M0_psnr": m0_psnr,
+        "M1_mse": m1_mse, "M1_psnr": m1_psnr,
+    }
+    print("\nGlobal metrics:")
+    for k, v in global_metrics.items():
+        print(f"  {k}: {v:.6g}")
+    json.dump(global_metrics, open(output / "global_metrics.json", "w"), indent=4)
+
     params = {k: np.stack(v, axis=1) for k, v in all_gaussians.items()}
     np.savez_compressed(output / "gaussians.npz", **params)
 
