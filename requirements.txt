@@ -5,3 +5,4 @@ h5py
 PyWavelets
 numpy
 rich
+ptwt
