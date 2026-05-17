@@ -16,7 +16,7 @@ PHI = 0
 Y_IDX = 0
 # Number of successive x slices to compress, centered around the middle of the x grid
 N_X_SLICES = 512
-N_Y_SLICES = 8
+N_Y_SLICES = 256
 
 
 def main(output: str | None, device: str):

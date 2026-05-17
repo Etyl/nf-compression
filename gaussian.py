@@ -122,6 +122,7 @@ class GaussianSplats2D(nn.Module):
         init_scale: float = 0.2,
         boundary: tuple = ("none", "none"),
         pixel_size: Tensor | None = None,
+        shared_init: bool = True,
     ):
         super().__init__()
         device = values.device
@@ -130,14 +131,24 @@ class GaussianSplats2D(nn.Module):
         B = values.shape[0]
         K = n_gaussians
 
-        # Per-slice importance-sampled init by |value|.
-        probs = values.abs().clamp(min=1e-12)
-        probs = probs / probs.sum(dim=-1, keepdim=True)        # (B, N)
-        idx = torch.multinomial(probs, K, replacement=True)    # (B, K)
-
-        self.mu = nn.Parameter(coords[idx].clone())                                    # (B, K, 2)
+        if shared_init:
+            # Single importance sample shared across the batch — aggregate |value|
+            # across slices, then broadcast the same (mu, c) to every slice.
+            probs = values.abs().clamp(min=1e-12).mean(dim=0)  # (N,)
+            probs = probs / probs.sum()
+            idx = torch.multinomial(probs, K, replacement=True)            # (K,)
+            mu_init = coords[idx]                                          # (K, 2)
+            c_init = values[:, idx].mean(dim=0)                            # (K,)
+            self.mu = nn.Parameter(mu_init.unsqueeze(0).expand(B, -1, -1).clone())
+            self.c = nn.Parameter(c_init.unsqueeze(0).expand(B, -1).clone())
+        else:
+            # Per-slice importance-sampled init by |value|.
+            probs = values.abs().clamp(min=1e-12)
+            probs = probs / probs.sum(dim=-1, keepdim=True)    # (B, N)
+            idx = torch.multinomial(probs, K, replacement=True)            # (B, K)
+            self.mu = nn.Parameter(coords[idx].clone())                                # (B, K, 2)
+            self.c = nn.Parameter(torch.gather(values, 1, idx).clone())                # (B, K)
         self.scale = nn.Parameter(torch.full((B, K, 2), float(init_scale), device=device))
-        self.c = nn.Parameter(torch.gather(values, 1, idx).clone())                    # (B, K)
         self.boundary = tuple(boundary)
         self.pixel_integral = pixel_size is not None
         if self.pixel_integral:
@@ -236,6 +247,7 @@ class GaussianSplattingCompressor:
             init_scale=float(self.config.get("init_scale", 0.2)),
             boundary=self.boundary,
             pixel_size=pixel_size,
+            shared_init=bool(self.config.get("shared_init", True)),
         ).to(self.device)
         if self.config.get("compile", True):
             model = torch.compile(model, mode="reduce-overhead")
@@ -312,6 +324,11 @@ class GaussianSplattingCompressor:
         peak2 = (peak ** 2).detach().cpu().numpy()
         scale_sq = (scale ** 2).detach()
 
+        # Adjacent-slice parameter regularization (summed MSE on mu/scale/c
+        # between batch i and i-1, weighted by a single global coefficient).
+        adj_reg = float(self.config.get("adjacency_reg", 0.0))
+        use_adj_reg = B > 1 and adj_reg > 0
+
         metrics_iters: list[int] = []
         per_iter_mse: list[list[float]] = [[] for _ in range(B)]
         per_iter_psnr: list[list[float]] = [[] for _ in range(B)]
@@ -352,6 +369,13 @@ class GaussianSplattingCompressor:
                 # Sum across slices — params are independent per slice, so each
                 # slice's gradient comes from its own term.
                 loss = mse_per_slice.sum() + 0.001 * self.model.c.abs().mean()
+                if use_adj_reg:
+                    adj_loss = (
+                        ((self.model.mu[1:]    - self.model.mu[:-1])    ** 2).mean()
+                        + ((self.model.scale[1:] - self.model.scale[:-1]) ** 2).mean()
+                        + ((self.model.c[1:]     - self.model.c[:-1])     ** 2).mean()
+                    )
+                    loss = loss + adj_reg * adj_loss
             loss.backward()
             optim.step()
             if profile:
@@ -367,7 +391,7 @@ class GaussianSplattingCompressor:
         t_fit = time.perf_counter() - t0
         if profile:
             prof.__exit__(None, None, None)
-        print(f"Optimization took {t_fit:.1f}s  (final total loss={loss.item():.6e})")
+        print(f"Optimization took {t_fit:.1f}s")
 
         # Per-slice final metrics on the original (unnormalized) scale.
         with torch.no_grad():

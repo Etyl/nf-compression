@@ -7,6 +7,17 @@ pixel_integral: true
 profile: false
 logging: false
 save_slice_info: false
+# When true, sample one set of K gaussian positions/amplitudes from the
+# batch-averaged |value| importance map and broadcast it to all slices, so every
+# slice starts from the same gaussians. When false, each slice is initialised
+# independently.
+shared_init: true
+# Regularisation strength on the summed MSE between mu, scale, and c of
+# adjacent batches (i.e. sum over params of ((p[i] - p[i-1])**2).mean()). 0
+# disables. Pairs naturally with shared_init=true so the params start aligned.
+adjacency_reg: 100.0
+
+
 # Boundary mode per axis (axis 0 = rows, axis 1 = cols).
 # Each entry is one of: "none", "symmetry", "periodicity".
 # "symmetry": axis is normalised to [0, 1] (instead of [-1, 1]); each gaussian
