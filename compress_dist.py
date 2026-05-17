@@ -48,6 +48,7 @@ def main(output: str | None, device: str):
     spatial_shape = tuple(X_batch.shape[1:])
     compressor = GaussianSplattingCompressor(config, spatial_shape)
     all_metrics = {}
+    all_gaussians = {"mu": [], "scale": [], "c": []}
 
     for y_idx in y_indices:
         # Stack all x slices into a single (B, N_vpar, N_mu) batch and fit in one fused pass.
@@ -60,6 +61,10 @@ def main(output: str | None, device: str):
 
         _, eval_metrics_list = compressor.compress(X_batch, splat_dirs)
         X_hat_batch = compressor.reconstruct(spatial_shape)   # (B, N_vpar, N_mu)
+
+        all_gaussians["mu"].append(compressor.model.mu.detach().cpu().numpy())
+        all_gaussians["scale"].append(compressor.model.scale.detach().cpu().numpy())
+        all_gaussians["c"].append(compressor.model.c.detach().cpu().numpy())
 
         # Override n_iters after first fitting
         compressor.config["n_iters"] = 1500
@@ -95,8 +100,31 @@ def main(output: str | None, device: str):
             plt.savefig(curr_output / "reconstruction.png", dpi=150)
             plt.close()
 
-        json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)
-        print(f"\nAll {N_X_SLICES} slices done. Aggregate metrics in {output / 'all_eval_metrics.json'}")
+
+    json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)
+    params = {k: np.stack(v, axis=1) for k, v in all_gaussians.items()}
+    np.savez_compressed(output / "gaussians.npz", **params)
+
+    maps_dir = output / "param_maps"
+    os.makedirs(maps_dir, exist_ok=True)
+    for name, arr in params.items():
+        K = arr.shape[2]
+        n_comp = arr.shape[3] if arr.ndim == 4 else 1
+        for b in range(K):
+            for p in range(n_comp):
+                m = arr[:, :, b, p] if arr.ndim == 4 else arr[:, :, b]
+                _, ax = plt.subplots()
+                im = ax.imshow(m.T, aspect="auto", origin="lower")
+                ax.set_xlabel("x")
+                ax.set_ylabel("y")
+                suffix = f"_p{p}" if arr.ndim == 4 else ""
+                ax.set_title(f"{name}[:,:,{b}{',' + str(p) if arr.ndim == 4 else ''}]")
+                plt.colorbar(im, ax=ax)
+                plt.tight_layout()
+                plt.savefig(maps_dir / f"{name}_b{b:03d}{suffix}.png", dpi=100)
+                plt.close()
+
+    print(f"\nAll {N_X_SLICES} slices done. Aggregate metrics in {output / 'all_eval_metrics.json'}")
 
 
 if __name__ == "__main__":
