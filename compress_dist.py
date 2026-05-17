@@ -8,7 +8,7 @@ import os
 import json
 import numpy as np
 
-from gaussian import GaussianSplattingCompressor
+from gaussian import GaussianSplattingCompressor, make_progress
 
 # Toroidal angle index of the phi slice to load
 PHI = 0
@@ -49,56 +49,60 @@ def main(output: str | None, device: str):
     compressor = GaussianSplattingCompressor(config, spatial_shape)
     all_metrics = {}
     all_gaussians = {"mu": [], "scale": [], "c": []}
+    print(f"\n=== Fitting {N_X_SLICES} slices in parallel, batch shape={tuple(X_batch.shape)} ===")
 
-    for y_idx in y_indices:
-        # Stack all x slices into a single (B, N_vpar, N_mu) batch and fit in one fused pass.
-        X_batch = torch.stack([X_5d[:, :, x_idx, y_idx] for x_idx in x_indices], dim=0)
-        spatial_shape = tuple(X_batch.shape[1:])
-        print(f"\n=== Fitting {N_X_SLICES} slices in parallel, batch shape={tuple(X_batch.shape)} ===")
+    with make_progress() as progress:
+        main_task = progress.add_task("Y slices", total=len(y_indices))
+        for y_idx in y_indices:
+            # Stack all x slices into a single (B, N_vpar, N_mu) batch and fit in one fused pass.
+            X_batch = torch.stack([X_5d[:, :, x_idx, y_idx] for x_idx in x_indices], dim=0)
+            spatial_shape = tuple(X_batch.shape[1:])
 
-        slice_dirs = [output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}" for x_idx in x_indices]
-        splat_dirs = [d / "splats" for d in slice_dirs]
+            slice_dirs = [output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}" for x_idx in x_indices]
+            splat_dirs = [d / "splats" for d in slice_dirs]
 
-        _, eval_metrics_list = compressor.compress(X_batch, splat_dirs)
-        X_hat_batch = compressor.reconstruct(spatial_shape)   # (B, N_vpar, N_mu)
+            _, eval_metrics_list = compressor.compress(X_batch, splat_dirs, progress=progress)
+            X_hat_batch = compressor.reconstruct(spatial_shape)   # (B, N_vpar, N_mu)
 
-        all_gaussians["mu"].append(compressor.model.mu.detach().cpu().numpy())
-        all_gaussians["scale"].append(compressor.model.scale.detach().cpu().numpy())
-        all_gaussians["c"].append(compressor.model.c.detach().cpu().numpy())
+            all_gaussians["mu"].append(compressor.model.mu.detach().cpu().numpy())
+            all_gaussians["scale"].append(compressor.model.scale.detach().cpu().numpy())
+            all_gaussians["c"].append(compressor.model.c.detach().cpu().numpy())
 
-        # Override n_iters after first fitting
-        compressor.config["n_iters"] = 1500
+            # Override n_iters after first fitting
+            compressor.config["n_iters"] = 1500
 
-        for b, x_idx in enumerate(x_indices):
-            curr_output = slice_dirs[b]
-            eval_metrics = eval_metrics_list[b]
-            all_metrics[f"x{x_idx}_y{y_idx}"] = eval_metrics
+            for b, x_idx in enumerate(x_indices):
+                curr_output = slice_dirs[b]
+                eval_metrics = eval_metrics_list[b]
+                all_metrics[f"x{x_idx}_y{y_idx}"] = eval_metrics
 
-            if not config.get("save_slice_info", False):
-                continue
+                if not config.get("save_slice_info", False):
+                    continue
 
-            os.makedirs(curr_output, exist_ok=True)
-            json.dump(eval_metrics, open(curr_output / "eval_metrics.json", "w"), indent=4)
+                os.makedirs(curr_output, exist_ok=True)
+                json.dump(eval_metrics, open(curr_output / "eval_metrics.json", "w"), indent=4)
 
-            X_2d = X_batch[b]
-            X_hat = X_hat_batch[b]
+                X_2d = X_batch[b]
+                X_hat = X_hat_batch[b]
 
-            _, axes = plt.subplots(1, 2, figsize=(10, 4))
-            im0 = axes[0].imshow(X_2d.cpu().numpy(), aspect="auto")
-            axes[0].set_title("Original distribution")
-            axes[0].set_xlabel("μ")
-            axes[0].set_ylabel("v_par")
-            plt.colorbar(im0, ax=axes[0])
+                _, axes = plt.subplots(1, 2, figsize=(10, 4))
+                im0 = axes[0].imshow(X_2d.cpu().numpy(), aspect="auto")
+                axes[0].set_title("Original distribution")
+                axes[0].set_xlabel("μ")
+                axes[0].set_ylabel("v_par")
+                plt.colorbar(im0, ax=axes[0])
 
-            im1 = axes[1].imshow(X_hat.cpu().numpy(), aspect="auto")
-            axes[1].set_title(f"Splatting reconstruction (K={config['n_gaussians']})")
-            axes[1].set_xlabel("μ")
-            axes[1].set_ylabel("v_par")
-            plt.colorbar(im1, ax=axes[1])
+                im1 = axes[1].imshow(X_hat.cpu().numpy(), aspect="auto")
+                axes[1].set_title(f"Splatting reconstruction (K={config['n_gaussians']})")
+                axes[1].set_xlabel("μ")
+                axes[1].set_ylabel("v_par")
+                plt.colorbar(im1, ax=axes[1])
 
-            plt.tight_layout()
-            plt.savefig(curr_output / "reconstruction.png", dpi=150)
-            plt.close()
+                plt.tight_layout()
+                plt.savefig(curr_output / "reconstruction.png", dpi=150)
+                plt.close()
+
+            progress.advance(main_task)
 
 
     json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)

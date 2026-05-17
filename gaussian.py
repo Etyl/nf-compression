@@ -11,7 +11,16 @@ from torch.profiler import profiler
 import yaml
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
-from tqdm import tqdm
+from rich.progress import (
+    BarColumn,
+    Progress,
+    ProgressColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.text import Text
 
 from modules.utils import get_coords
 
@@ -19,6 +28,26 @@ from modules.utils import get_coords
 SQRT2 = float(np.sqrt(2.0))
 PI_HALF = float(np.pi / 2.0)
 SQRT_PI_HALF = float(np.sqrt(np.pi / 2.0))
+
+
+class RateColumn(ProgressColumn):
+    def render(self, task) -> Text:
+        speed = task.finished_speed or task.speed
+        if speed is None:
+            return Text("? it/s", style="progress.data.speed")
+        return Text(f"{speed:.1f} it/s", style="progress.data.speed")
+
+
+def make_progress() -> Progress:
+    return Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        RateColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        refresh_per_second=4,
+    )
 
 
 def _image_axis(mu_ax: Tensor, mode: str) -> Tensor:
@@ -212,6 +241,10 @@ class GaussianSplattingCompressor:
         # Per-slice normalization parameters cached after compress().
         self._scale: Tensor | None = None    # (B,)
         self._min_val: Tensor | None = None  # (B,)
+        # Persistent batch progress bar (reused across compress() calls to
+        # avoid the main bar jittering when the batch row appears/disappears).
+        self._batch_progress: Progress | None = None
+        self._batch_task = None
 
     def _make_coords(self, shape: tuple[int, ...]) -> Tensor:
         # get_coords returns each axis in [-1, 1); remap symmetry axes to [0, 1).
@@ -263,6 +296,7 @@ class GaussianSplattingCompressor:
         self,
         X: Tensor,
         output_dirs: pathlib.Path | str | list,
+        progress: Progress | None = None,
     ) -> tuple[list[dict] | dict, list[dict] | dict]:
         """Fit B slices in parallel on a single fused forward/backward.
         - X: (B, H, W) or (H, W). Each slice is normalized independently.
@@ -354,14 +388,20 @@ class GaussianSplattingCompressor:
                 plt.savefig(output_dirs[b] / "initial_approximation.svg")
                 plt.close()
 
-        print(
-            f"Optimizing {self.config['n_gaussians']} 2D gaussian splats × {B} slices "
-            f"on {values.shape[-1]} points/slice for {n_iters} iters "
-            f"(device={self.device}, amp_dtype={amp_dtype})..."
-        )
+        own_progress = progress is None
+        if own_progress:
+            progress = make_progress()
+            progress.start()
+        description = f"Batch fit (B={B})"
+        if self._batch_progress is progress and self._batch_task is not None:
+            batch_task = self._batch_task
+            progress.reset(batch_task, total=n_iters, description=description)
+        else:
+            batch_task = progress.add_task(description, total=n_iters)
+            self._batch_progress = progress
+            self._batch_task = batch_task
         t0 = time.perf_counter()
-        pbar = tqdm(range(n_iters), mininterval=1.0)
-        for it in pbar:
+        for it in range(n_iters):
             optim.zero_grad(set_to_none=True)
             with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
                 pred = self.model(self.coords_y, self.coords_x).flatten(1)     # (B, N)
@@ -388,10 +428,15 @@ class GaussianSplattingCompressor:
                     per_iter_mse[b].append(mse_b)
                     psnr_b = (10 * log10(peak2[b] / mse_b)) if mse_b > 0 else float("inf")
                     per_iter_psnr[b].append(psnr_b)
+            progress.advance(batch_task)
         t_fit = time.perf_counter() - t0
+        if own_progress:
+            progress.remove_task(batch_task)
+            progress.stop()
+            self._batch_progress = None
+            self._batch_task = None
         if profile:
             prof.__exit__(None, None, None)
-        print(f"Optimization took {t_fit:.1f}s")
 
         # Per-slice final metrics on the original (unnormalized) scale.
         with torch.no_grad():
