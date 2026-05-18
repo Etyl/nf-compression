@@ -28,8 +28,13 @@ from modules.utils import get_coords
 SQRT2 = float(np.sqrt(2.0))
 PI_HALF = float(np.pi / 2.0)
 SQRT_PI_HALF = float(np.sqrt(np.pi / 2.0))
-# Floor for the per-axis Gaussian sigma
 SCALE_EPS = 1e-6
+
+_AMP_DTYPE_MAP: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
+    "float16": torch.float16,   "fp16": torch.float16,  "half": torch.float16,
+    "float32": torch.float32,   "fp32": torch.float32,  "none": torch.float32,
+}
 
 
 def _safe_sigma(scale: Tensor) -> Tensor:
@@ -250,6 +255,16 @@ class GaussianSplattingCompressor:
         # Per-slice normalization parameters cached after compress().
         self._scale: Tensor | None = None    # (B,)
         self._min_val: Tensor | None = None  # (B,)
+        # Optimizer persisted across compress() calls so Adam's momentum/variance
+        # warm-starts the next batch (consistent with warm-started model params).
+        self._optimizer: torch.optim.Adam | None = None
+        self._opt_lr: float | None = None
+        # Config-derived constants that don't change between calls.
+        amp_key = str(self.config.get("amp_dtype", "none")).lower()
+        self._amp_dtype: torch.dtype = _AMP_DTYPE_MAP[amp_key]
+        self._use_amp: bool = self.device.type == "cuda" and self._amp_dtype != torch.float32
+        self._log_metrics: bool = bool(self.config.get("logging", False))
+        self._adj_reg: float = float(self.config.get("adjacency_reg", 0.0))
         # Persistent batch progress bar (reused across compress() calls to
         # avoid the main bar jittering when the batch row appears/disappears).
         self._batch_progress: Progress | None = None
@@ -341,15 +356,10 @@ class GaussianSplattingCompressor:
         n_iters = int(self.config.get("n_iters", 2000))
         lr = float(self.config.get("lr", 1e-2))
         log_every = max(1, n_iters // 100)
-        optim = torch.optim.Adam(self.model.parameters(), lr=lr)
-
-        amp_dtype_map = {
-            "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
-            "float16": torch.float16, "fp16": torch.float16, "half": torch.float16,
-            "float32": torch.float32, "fp32": torch.float32, "none": torch.float32,
-        }
-        amp_dtype = amp_dtype_map[str(self.config.get("amp_dtype", "none")).lower()]
-        use_amp = self.device.type == "cuda" and amp_dtype != torch.float32
+        if self._optimizer is None or self._opt_lr != lr:
+            self._optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
+            self._opt_lr = lr
+        optim = self._optimizer
 
         profile = self.config.get("profile", False)
         if profile:
@@ -362,14 +372,12 @@ class GaussianSplattingCompressor:
             )
             prof.__enter__()
 
-        log_metrics = bool(self.config.get("logging", False))
+        log_metrics = self._log_metrics
         peak = X_flat.abs().max(dim=-1).values                               # (B,)
         peak2 = (peak ** 2).detach().cpu().numpy()
         scale_sq = (scale ** 2).detach()
 
-        # Adjacent-slice parameter regularization (summed MSE on mu/scale/c
-        # between batch i and i-1, weighted by a single global coefficient).
-        adj_reg = float(self.config.get("adjacency_reg", 0.0))
+        adj_reg = self._adj_reg
         use_adj_reg = B > 1 and adj_reg > 0
 
         metrics_iters: list[int] = []
@@ -412,7 +420,7 @@ class GaussianSplattingCompressor:
         t0 = time.perf_counter()
         for it in range(n_iters):
             optim.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
+            with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp):
                 pred = self.model(self.coords_y, self.coords_x).flatten(1)     # (B, N)
                 mse_per_slice = ((pred - values) ** 2).mean(dim=-1)            # (B,)
                 # Sum across slices — params are independent per slice, so each
@@ -674,7 +682,10 @@ class GaussianSplattingCompressor:
         if self._model is None:
             raise RuntimeError("reconstruct() called before compress(); no fitted model in memory.")
         spatial = tuple(shape) if len(shape) == 2 else tuple(shape[1:])
-        coords_y, coords_x = self._make_coords_1d(spatial)
+        if spatial == self.input_shape:
+            coords_y, coords_x = self.coords_y, self.coords_x
+        else:
+            coords_y, coords_x = self._make_coords_1d(spatial)
         with torch.no_grad():
             X_hat = self._model(coords_y, coords_x)                                        # (B, H, W)
         scale = self._scale.to(X_hat)

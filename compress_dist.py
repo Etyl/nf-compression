@@ -3,6 +3,7 @@ import yaml
 import matplotlib.pyplot as plt
 import argparse
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import os
 import json
@@ -44,25 +45,32 @@ def main(output: str | None, device: str):
     config = yaml.safe_load(open(config_dir / "gaussian_2d.yml"))
     config["device"] = device
 
-    X_batch = torch.stack([X_5d[:, :, x_idx, y_indices[0]] for x_idx in x_indices], dim=0)
-    spatial_shape = tuple(X_batch.shape[1:])
+    # Shape inference without stacking a full batch
+    spatial_shape = (X_5d.shape[0], X_5d.shape[1])  # (N_vpar, N_mu) per slice
     compressor = GaussianSplattingCompressor(config, spatial_shape)
     all_metrics = {}
     all_gaussians = {"mu": [], "scale": [], "c": []}
-    print(f"\n=== Fitting {N_X_SLICES} slices in parallel, batch shape={tuple(X_batch.shape)} ===")
+    need_recon = config.get("save_slice_info", False)
+    print(f"\n=== Fitting {N_X_SLICES} slices in parallel, per-slice shape={spatial_shape} ===")
 
-    with make_progress() as progress:
+    def _stack_y(y_idx: int) -> torch.Tensor:
+        return X_5d[:, :, :N_X_SLICES, y_idx].permute(2, 0, 1).contiguous()
+
+    with ThreadPoolExecutor(max_workers=1) as pool, make_progress() as progress:
         main_task = progress.add_task("Y slices", total=len(y_indices))
-        for y_idx in y_indices:
-            # Stack all x slices into a single (B, N_vpar, N_mu) batch and fit in one fused pass.
-            X_batch = torch.stack([X_5d[:, :, x_idx, y_idx] for x_idx in x_indices], dim=0)
-            spatial_shape = tuple(X_batch.shape[1:])
+        future = pool.submit(_stack_y, y_indices[0])
+        for i, y_idx in enumerate(y_indices):
+            X_batch = future.result()
+            # Prefetch next batch while GPU fits current one
+            if i + 1 < len(y_indices):
+                future = pool.submit(_stack_y, y_indices[i + 1])
 
             slice_dirs = [output / f"phi{PHI:03d}_x{x_idx}_y{y_idx}" for x_idx in x_indices]
             splat_dirs = [d / "splats" for d in slice_dirs]
 
             _, eval_metrics_list = compressor.compress(X_batch, splat_dirs, progress=progress)
-            X_hat_batch = compressor.reconstruct(spatial_shape)   # (B, N_vpar, N_mu)
+            if need_recon:
+                X_hat_batch = compressor.reconstruct(spatial_shape)
 
             all_gaussians["mu"].append(compressor.model.mu.detach().cpu().numpy())
             all_gaussians["scale"].append(compressor.model.scale.detach().cpu().numpy())
