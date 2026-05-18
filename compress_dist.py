@@ -9,6 +9,7 @@ import json
 import numpy as np
 
 from gaussian import GaussianSplattingCompressor, make_progress
+from moments import eval_moments
 
 # Toroidal angle index of the phi slice to load
 PHI = 0
@@ -49,11 +50,13 @@ def main(output: str | None, device: str):
     compressor = GaussianSplattingCompressor(config, spatial_shape)
     all_metrics = {}
     all_gaussians = {"mu": [], "scale": [], "c": []}
+    N_vpar, N_mu = X_5d.shape[0], X_5d.shape[1]
+    X_rec_full = torch.zeros(N_vpar, N_mu, N_X_SLICES, len(y_indices))
     print(f"\n=== Fitting {N_X_SLICES} slices in parallel, batch shape={tuple(X_batch.shape)} ===")
 
     with make_progress() as progress:
         main_task = progress.add_task("Y slices", total=len(y_indices))
-        for y_idx in y_indices:
+        for y_loop_idx, y_idx in enumerate(y_indices):
             # Stack all x slices into a single (B, N_vpar, N_mu) batch and fit in one fused pass.
             X_batch = torch.stack([X_5d[:, :, x_idx, y_idx] for x_idx in x_indices], dim=0)
             spatial_shape = tuple(X_batch.shape[1:])
@@ -63,6 +66,7 @@ def main(output: str | None, device: str):
 
             _, eval_metrics_list = compressor.compress(X_batch, splat_dirs, progress=progress)
             X_hat_batch = compressor.reconstruct(spatial_shape)   # (B, N_vpar, N_mu)
+            X_rec_full[:, :, :, y_loop_idx] = X_hat_batch.permute(1, 2, 0).cpu()
 
             all_gaussians["mu"].append(compressor.model.mu.detach().cpu().numpy())
             all_gaussians["scale"].append(compressor.model.scale.detach().cpu().numpy())
@@ -107,31 +111,14 @@ def main(output: str | None, device: str):
 
     json.dump(all_metrics, open(output / "all_eval_metrics.json", "w"), indent=4)
 
-    metrics_list = list(all_metrics.values())
-    mse_arr = np.array([m["mse"] for m in metrics_list], dtype=np.float64)
-    psnr_arr = np.array([m["psnr"] for m in metrics_list], dtype=np.float64)
-    # Recover per-slice peak^2 from (mse, psnr) since it isn't stored directly.
-    peak2_per_slice = 10.0 ** (psnr_arr / 10.0) * mse_arr
-    global_mse = float(mse_arr.mean())
-    global_peak2 = float(peak2_per_slice.max())
-    global_psnr = float(10.0 * np.log10(global_peak2 / global_mse)) if global_mse > 0 else float("inf")
+    X_orig = X_5d[:, :, x_indices][:, :, :, y_indices]
+    global_mse = torch.mean((X_orig - X_rec_full) ** 2).item()
+    peak = X_orig.abs().max().item()
+    global_psnr = 10.0 * np.log10(peak ** 2 / global_mse) if global_mse > 0 else float("inf")
 
-    def _moment_psnr(base_key: str, rec_key: str) -> tuple[float, float]:
-        base = np.array([m[base_key] for m in metrics_list], dtype=np.float64)
-        rec = np.array([m[rec_key] for m in metrics_list], dtype=np.float64)
-        mse = float(np.mean((rec - base) ** 2))
-        peak2 = float(np.abs(base).max() ** 2)
-        psnr = float(10.0 * np.log10(peak2 / mse)) if mse > 0 else float("inf")
-        return mse, psnr
+    moment_metrics = eval_moments(X_orig, X_rec_full, output)
 
-    m0_mse, m0_psnr = _moment_psnr("M0_base", "M0_reconstructed")
-    m1_mse, m1_psnr = _moment_psnr("M1_base", "M1_reconstructed")
-
-    global_metrics = {
-        "mse": global_mse, "psnr": global_psnr,
-        "M0_mse": m0_mse, "M0_psnr": m0_psnr,
-        "M1_mse": m1_mse, "M1_psnr": m1_psnr,
-    }
+    global_metrics = {"mse": global_mse, "psnr": global_psnr, **moment_metrics}
     print("\nGlobal metrics:")
     for k, v in global_metrics.items():
         print(f"  {k}: {v:.6g}")
@@ -140,24 +127,25 @@ def main(output: str | None, device: str):
     params = {k: np.stack(v, axis=1) for k, v in all_gaussians.items()}
     np.savez_compressed(output / "gaussians.npz", **params)
 
-    maps_dir = output / "param_maps"
-    os.makedirs(maps_dir, exist_ok=True)
-    for name, arr in params.items():
-        K = arr.shape[2]
-        n_comp = arr.shape[3] if arr.ndim == 4 else 1
-        for b in range(K):
-            for p in range(n_comp):
-                m = arr[:, :, b, p] if arr.ndim == 4 else arr[:, :, b]
-                _, ax = plt.subplots()
-                im = ax.imshow(m.T, aspect="auto", origin="lower")
-                ax.set_xlabel("x")
-                ax.set_ylabel("y")
-                suffix = f"_p{p}" if arr.ndim == 4 else ""
-                ax.set_title(f"{name}[:,:,{b}{',' + str(p) if arr.ndim == 4 else ''}]")
-                plt.colorbar(im, ax=ax)
-                plt.tight_layout()
-                plt.savefig(maps_dir / f"{name}_b{b:03d}{suffix}.png", dpi=100)
-                plt.close()
+    if config.get("plot_param_maps", False):
+        maps_dir = output / "param_maps"
+        os.makedirs(maps_dir, exist_ok=True)
+        for name, arr in params.items():
+            K = arr.shape[2]
+            n_comp = arr.shape[3] if arr.ndim == 4 else 1
+            for b in range(K):
+                for p in range(n_comp):
+                    m = arr[:, :, b, p] if arr.ndim == 4 else arr[:, :, b]
+                    _, ax = plt.subplots()
+                    im = ax.imshow(m.T, aspect="auto", origin="lower")
+                    ax.set_xlabel("x")
+                    ax.set_ylabel("y")
+                    suffix = f"_p{p}" if arr.ndim == 4 else ""
+                    ax.set_title(f"{name}[:,:,{b}{',' + str(p) if arr.ndim == 4 else ''}]")
+                    plt.colorbar(im, ax=ax)
+                    plt.tight_layout()
+                    plt.savefig(maps_dir / f"{name}_b{b:03d}{suffix}.png", dpi=100)
+                    plt.close()
 
     print(f"\nAll {N_X_SLICES} slices done. Aggregate metrics in {output / 'all_eval_metrics.json'}")
 

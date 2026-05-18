@@ -218,3 +218,5 @@ config_files.yml
 *.png
 checkpoints/
 *.mp4
+.claude/
+output_ref/

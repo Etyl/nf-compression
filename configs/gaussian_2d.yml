@@ -7,6 +7,7 @@ pixel_integral: true
 profile: false
 logging: false
 save_slice_info: false
+plot_param_maps: false
 # When true, sample one set of K gaussian positions/amplitudes from the
 # batch-averaged |value| importance map and broadcast it to all slices, so every
 # slice starts from the same gaussians. When false, each slice is initialised
