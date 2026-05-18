@@ -42,10 +42,26 @@ class WaveletCompressor:
         if keep_fraction >= 1.0:
             return coeffs
 
-        all_abs = torch.cat([t.abs().flatten() for t in _iter_tensors(coeffs)])
-        keep_count = max(1, int(np.ceil(keep_fraction * all_abs.numel())))
-        threshold = torch.kthvalue(all_abs, all_abs.numel() - keep_count + 1).values
-        del all_abs
+        total = sum(t.numel() for t in _iter_tensors(coeffs))
+        keep_count = max(1, int(np.ceil(keep_fraction * total)))
+
+        # Pass 1: global max to set histogram range (O(1) memory per tensor)
+        global_max = max(t.abs().max().item() for t in _iter_tensors(coeffs))
+        if global_max == 0.0:
+            return _map_tensors(coeffs, torch.zeros_like)
+
+        # Pass 2: build histogram of abs values one tensor at a time
+        n_bins = 65536
+        hist = np.zeros(n_bins, dtype=np.int64)
+        scale = (n_bins - 1) / global_max
+        for t in _iter_tensors(coeffs):
+            idx = (t.abs().cpu().float().numpy().ravel() * scale).astype(np.int32).clip(0, n_bins - 1)
+            hist += np.bincount(idx, minlength=n_bins)
+
+        # Find threshold: smallest value such that keep_count elements are >= it
+        cumsum_from_top = np.cumsum(hist[::-1])
+        i = int(np.searchsorted(cumsum_from_top, keep_count, side="left"))
+        threshold = global_max * max(0, n_bins - 1 - i) / (n_bins - 1)
 
         return _map_tensors(
             coeffs,
@@ -63,6 +79,7 @@ class WaveletCompressor:
         print("Selecting coefficients...")
         t_select = time.perf_counter()
         coeffs_thresh = self._threshold_coeffs(coeffs)
+        del coeffs
         coeffs_thresh = _map_tensors(coeffs_thresh, lambda t: t.to(torch.float16))
         t_select = time.perf_counter() - t_select
         print(f"Coefficient selection took {t_select:.2f} seconds")
@@ -70,12 +87,14 @@ class WaveletCompressor:
         t_compress = time.perf_counter() - t0
         print(f"Compression took {t_compress:.2f} seconds")
 
-        coeffs_recon = _map_tensors(coeffs_thresh, lambda t: t.to(torch.float32))
-        self.X_hat = self._reconstruct(coeffs_recon, ndim).detach()
-
         os.makedirs(output_dir, exist_ok=True)
         flat_arrays = [t.cpu().numpy() for t in _iter_tensors(coeffs_thresh)]
         np.savez_compressed(output_dir / "coeffs.npz", *flat_arrays)
+
+        coeffs_recon = _map_tensors(coeffs_thresh, lambda t: t.to(torch.float32))
+        del coeffs_thresh
+        self.X_hat = self._reconstruct(coeffs_recon, ndim).detach()
+        del coeffs_recon
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
         mse = ((X - self.X_hat) ** 2).mean().item()
