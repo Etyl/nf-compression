@@ -1,4 +1,4 @@
-n_gaussians: 50
+n_gaussians: 120
 n_iters: 20000
 lr: 1.0e-3
 init_scale: 0.2
@@ -7,7 +7,7 @@ pixel_integral: true
 profile: false
 logging: false
 save_slice_info: false
-plot_param_maps: false
+plot_param_maps: true
 # When true, sample one set of K gaussian positions/amplitudes from the
 # batch-averaged |value| importance map and broadcast it to all slices, so every
 # slice starts from the same gaussians. When false, each slice is initialised
@@ -16,7 +16,7 @@ shared_init: true
 # Regularisation strength on the summed MSE between mu, scale, and c of
 # adjacent batches (i.e. sum over params of ((p[i] - p[i-1])**2).mean()). 0
 # disables. Pairs naturally with shared_init=true so the params start aligned.
-adjacency_reg: 0.0 # 100.0
+adjacency_reg: 100.0 # 100.0
 
 
 # Boundary mode per axis (axis 0 = rows, axis 1 = cols).

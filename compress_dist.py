@@ -17,8 +17,8 @@ PHI = 0
 # Spatial index for the fixed y dimension (None → center of grid)
 Y_IDX = 0
 # Number of successive x slices to compress, centered around the middle of the x grid
-N_X_SLICES = 512
-N_Y_SLICES = 256
+N_X_SLICES = 256
+N_Y_SLICES = 8
 
 
 def main(output: str | None, device: str):
