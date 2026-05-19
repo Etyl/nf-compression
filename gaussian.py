@@ -447,13 +447,16 @@ class GaussianSplattingCompressor:
                     per_iter_psnr[b].append(psnr_b)
             progress.advance(batch_task)
         t_fit = time.perf_counter() - t0
+        if profile:
+            prof.__exit__(None, None, None)
+
+        self._finetune_moments(values, progress=progress)
+
         if own_progress:
             progress.remove_task(batch_task)
             progress.stop()
             self._batch_progress = None
             self._batch_task = None
-        if profile:
-            prof.__exit__(None, None, None)
 
         # Per-slice final metrics on the original (unnormalized) scale.
         with torch.no_grad():
@@ -647,16 +650,28 @@ class GaussianSplattingCompressor:
         base = discrete(X_norm)
         with torch.no_grad():
             X_hat_norm = self.model(self.coords_y, self.coords_x).flatten(1)               # (B, N)
-        reconstructed = discrete(X_hat_norm)
+            reconstructed = discrete(X_hat_norm)
+            M0, M1_0, M1_1 = self._gaussian_moments_analytic()
+        gaussian = {
+            "M0":       M0.tolist(),
+            "M1_axis0": M1_0.tolist(),
+            "M1_axis1": M1_1.tolist(),
+        }
+        return {"base": base, "reconstructed": reconstructed, "gaussian": gaussian}
 
+    def _gaussian_moments_analytic(self) -> tuple[Tensor, Tensor, Tensor]:
+        """Analytic (M0, M1_axis0, M1_axis1) of the fitted gaussian field over
+        the canonical domain ([-1, 1] or [0, 1] for symmetry-mirrored axes).
+        Each tensor is (B,) and retains grad through the model parameters —
+        wrap in `torch.no_grad()` for eval-only callers."""
         a_y, b_y = (0.0, 1.0) if self.boundary[0] == "symmetry" else (-1.0, 1.0)
         a_x, b_x = (0.0, 1.0) if self.boundary[1] == "symmetry" else (-1.0, 1.0)
 
-        images = gaussian_image_positions(self.model.mu.detach(), self.boundary)
+        images = gaussian_image_positions(self.model.mu, self.boundary)
         M = len(images)
         mu_all = torch.cat(images, dim=1)                                                  # (B, K*M, 2)
-        c_all = self.model.c.detach().repeat(1, M)                                         # (B, K*M)
-        scale_all = _safe_sigma(self.model.scale.detach()).repeat(1, M, 1)                 # (B, K*M, 2)
+        c_all = self.model.c.repeat(1, M)                                                  # (B, K*M)
+        scale_all = _safe_sigma(self.model.scale).repeat(1, M, 1)                          # (B, K*M, 2)
 
         def axis_int(mu: Tensor, sigma: Tensor, a: float, b: float) -> tuple[Tensor, Tensor]:
             za = (a - mu) / (sigma * SQRT2)
@@ -669,13 +684,67 @@ class GaussianSplattingCompressor:
 
         Iy, IyY = axis_int(mu_all[..., 0], scale_all[..., 0], a_y, b_y)   # (B, K*M)
         Ix, IxX = axis_int(mu_all[..., 1], scale_all[..., 1], a_x, b_x)   # (B, K*M)
+        return (
+            (c_all * Iy  * Ix ).sum(dim=-1),
+            (c_all * IyY * Ix ).sum(dim=-1),
+            (c_all * Iy  * IxX).sum(dim=-1),
+        )
 
-        gaussian = {
-            "M0":       (c_all * Iy  * Ix ).sum(dim=-1).tolist(),
-            "M1_axis0": (c_all * IyY * Ix ).sum(dim=-1).tolist(),
-            "M1_axis1": (c_all * Iy  * IxX).sum(dim=-1).tolist(),
-        }
-        return {"base": base, "reconstructed": reconstructed, "gaussian": gaussian}
+    def _finetune_moments(self, values: Tensor, progress: Progress | None = None) -> None:
+        """Post-training finetune that matches the gaussian model's M0/M1 to
+        the base (normalised) data's moments while keeping the MSE small.
+        No-op when `config["moment_finetune"]["n_iters"]` is 0.
+
+        values: (B, N) per-slice normalised targets (the same tensor that the
+        main fit loop optimises against)."""
+        cfg = self.config.get("moment_finetune") or {}
+        n_iters = int(cfg.get("n_iters", 0))
+        if n_iters <= 0:
+            return
+        lr = float(cfg.get("lr", 1e-3))
+        w_mse = float(cfg.get("weight_mse", 1.0))
+        w_m0 = float(cfg.get("weight_m0", 1.0))
+        w_m1 = float(cfg.get("weight_m1", 1.0))
+
+        # Target moments from the base (normalised) data — discrete sum over
+        # pixel centres, matching the convention used in compute_moments.
+        pixel_size = self._pixel_size(self.input_shape)
+        pixel_area = (pixel_size[0] * pixel_size[1]).item()
+        pixel_center = self.coords + 0.5 * pixel_size[None, :]                              # (N, 2)
+        with torch.no_grad():
+            m0_target = values.sum(dim=-1) * pixel_area                                     # (B,)
+            m1_target = (pixel_center[None, :, :] * values[:, :, None]).sum(dim=1) * pixel_area  # (B, 2)
+            # Per-moment squared scale so weight_m0/weight_m1 are commensurate
+            # regardless of the raw amplitudes of M0 and M1 across the batch.
+            m0_scale_sq = m0_target.abs().max().clamp(min=1e-12) ** 2
+            m1_scale_sq = m1_target.abs().amax(dim=0).clamp(min=1e-12) ** 2                # (2,)
+
+        optim = torch.optim.Adam(self.model.parameters(), lr=lr)
+        own_progress = progress is None
+        if own_progress:
+            progress = make_progress()
+            progress.start()
+        task = progress.add_task("Moment finetune", total=n_iters)
+        try:
+            for _ in range(n_iters):
+                optim.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=self.device.type, dtype=self._amp_dtype, enabled=self._use_amp):
+                    pred = self.model(self.coords_y, self.coords_x).flatten(1)              # (B, N)
+                    mse = ((pred - values) ** 2).mean()
+                    m0, m1_0, m1_1 = self._gaussian_moments_analytic()
+                    loss_m0 = ((m0 - m0_target) ** 2).mean() / m0_scale_sq
+                    loss_m1 = (
+                        ((m1_0 - m1_target[:, 0]) ** 2).mean() / m1_scale_sq[0]
+                        + ((m1_1 - m1_target[:, 1]) ** 2).mean() / m1_scale_sq[1]
+                    )
+                    loss = w_mse * mse + w_m0 * loss_m0 + w_m1 * loss_m1
+                loss.backward()
+                optim.step()
+                progress.advance(task)
+        finally:
+            progress.remove_task(task)
+            if own_progress:
+                progress.stop()
 
     def reconstruct(self, shape: tuple[int, ...]) -> Tensor:
         """Returns (B, H, W) where B is the batch the model was fit on."""
