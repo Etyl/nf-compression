@@ -1,0 +1,7 @@
+# which axis of the input tensor is the JPEG2000 "components"
+# (decorrelated by the MCT). The last two axes are the 2-D image.
+component_axis: 0
+# "klt" (recommended, PCA across components) or "none".
+mct: klt
+# forwarded to OpenJPEG (imagecodecs.jpeg2k_encode level=).
+level: 50
