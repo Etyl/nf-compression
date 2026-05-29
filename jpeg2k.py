@@ -19,7 +19,9 @@ class Jpeg2kCompressor:
         self.mct: str = config.get("mct", "klt")
         if self.mct not in ("klt", "none"):
             raise ValueError(f"mct must be 'klt' or 'none', got {self.mct!r}")
-        self.compression_ratio: float = float(config.get("level", 50.0))
+        # NOTE: imagecodecs' `level` is a target quality in dB (higher = better
+        # quality + more bytes), NOT a compression ratio.
+        self.level: float = float(config.get("level", 50.0))
         self.reversible: bool = False
 
     def compress(self, X_tensor: torch.Tensor, output_dir: pathlib.Path) -> tuple[dict, dict]:
@@ -36,7 +38,6 @@ class Jpeg2kCompressor:
         X_flat = X_cbhw.reshape(C, B * H * W)
 
         if self.mct == "klt" and C > 1:
-            print(f"Computing KLT basis over {C} components...")
             mean = X_flat.mean(axis=1, keepdims=True).astype(np.float32)
             Xc = X_flat - mean
             cov = (Xc @ Xc.T) / Xc.shape[1]
@@ -56,19 +57,20 @@ class Jpeg2kCompressor:
             global_scale = 1.0
         q = np.round(Y * (INT16_MAX / global_scale)).clip(-INT16_MAX, INT16_MAX).astype(np.int16)
 
-        print(f"Encoding {C * B} 2-D slices with JPEG2000 (level={self.compression_ratio})...")
         t_enc = time.perf_counter()
         bitstreams: list[bytes] = []
+        q_hat = np.empty_like(q)  # what the decoder actually recovers (lossy)
         for c in range(C):
             for b in range(B):
                 stream = imagecodecs.jpeg2k_encode(
-                    q[c, b],
-                    level=self.compression_ratio,
+                    np.ascontiguousarray(q[c, b]),
+                    level=self.level,
                     reversible=self.reversible,
                 )
                 bitstreams.append(bytes(stream))
+                # Decode back so metrics/reconstruction reflect the real lossy
+                q_hat[c, b] = imagecodecs.jpeg2k_decode(stream).astype(np.int16)
         t_enc = time.perf_counter() - t_enc
-        print(f"JPEG2000 encoding took {t_enc:.2f} seconds")
 
         lengths = np.array([len(s) for s in bitstreams], dtype=np.int64)
         offsets = np.concatenate([[0], np.cumsum(lengths)])
@@ -90,10 +92,9 @@ class Jpeg2kCompressor:
         yaml.dump(self.config, open(output_dir / "config.yaml", "w"))
 
         t_compress = time.perf_counter() - t0
-        print(f"Compression took {t_compress:.2f} seconds")
 
-        # Reconstruct in-memory for metrics + later reconstruct() calls.
-        self.X_hat = self._reconstruct_arrays(U, mean, global_scale, q)
+        # Reconstruct in-memory for metrics + later reconstruct() calls
+        self.X_hat = self._reconstruct_arrays(U, mean, global_scale, q_hat)
 
         X_orig_t = X_tensor.detach().to(torch.float32).cpu()
         X_hat_t = torch.from_numpy(self.X_hat)

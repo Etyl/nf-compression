@@ -281,7 +281,7 @@ class NFCompressor:
                 metrics["time"].append(time.perf_counter() - t0)
                 progress.update()
 
-            if logging:
+            if logging or epoch == n_epochs - 1:
                 # TODO refactor this
                 eval_metrics_epoch = self._eval(X, batch_size)
                 eval_metrics["mse"].append(eval_metrics_epoch["mse"])
